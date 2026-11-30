@@ -1149,16 +1149,17 @@ def test_cancellation_wakeup_keeps_fifo_order_with_later_callbacks(schedule: str
             try:
                 await ctx.wait_for_external_event("never")
             finally:
-                ctx.call_activity(f"{name}-finally")
+                eager.call_activity(f"{name}-finally")
 
+        eager = ctx.as_task_context()
         first = asyncio.create_task(child("first"))
         second = asyncio.create_task(child("second"))
         await ctx.call_activity("start")
         first.cancel()
         if schedule == "call_soon":
-            loop.call_soon(ctx.call_activity, "callback")
+            loop.call_soon(eager.call_activity, "callback")
         else:
-            loop.call_later(0, ctx.call_activity, "callback")
+            loop.call_later(0, eager.call_activity, "callback")
         # A later cancellation must not overtake the callback queued before it.
         second.cancel()
         for branch in (first, second):
@@ -1204,7 +1205,7 @@ def test_shared_handle_waiter_removal_is_constant_time(
     _CountingFuture.comparisons = 0
 
     async def orchestrator(ctx: task.OrchestrationContext, _: Any) -> list[int]:
-        shared = ctx.call_activity("shared", return_type=int)
+        shared = ctx.as_task_context().call_activity("shared", return_type=int)
         abandoned = [asyncio.create_task(shared.wait()) for _ in range(count)]
         await asyncio.sleep(0)
         # Withdraw the newest waiter first, one step at a time.
@@ -1747,7 +1748,7 @@ def test_teardown_cannot_wait_for_or_consume_external_events(buffered: bool) -> 
                 await ctx.wait_for_external_event("never")
             finally:
                 try:
-                    ctx.wait_for_external_event("approval")
+                    ctx.as_task_context().wait_for_external_event("approval")
                 except RuntimeError as error:
                     errors.append(str(error))
 

@@ -9,9 +9,7 @@ import functools
 import inspect
 import logging
 import sys
-import weakref
-from collections.abc import Callable, Coroutine, Generator
-from contextlib import contextmanager
+from collections.abc import Callable, Coroutine
 from datetime import datetime, timedelta
 from typing import Any, Concatenate, ParamSpec, TypeVar, overload
 
@@ -27,11 +25,11 @@ R = TypeVar("R")
 def _cold_operation(
     operation: Callable[Concatenate[AsyncOrchestrationContext, P], Coroutine[Any, Any, R]],
 ) -> Callable[Concatenate[AsyncOrchestrationContext, P], Coroutine[Any, Any, R]]:
-    """Weakly track each operation coroutine so dispatch teardown can close unstarted ones."""
+    """Track each operation coroutine so dispatch teardown can close unstarted ones."""
     @functools.wraps(operation)
     def create(self: AsyncOrchestrationContext, /, *args: P.args, **kwargs: P.kwargs) -> Coroutine[Any, Any, R]:
         coroutine = operation(self, *args, **kwargs)
-        self._operations.add(coroutine)  # pyright: ignore[reportPrivateUsage]
+        self._track_operation(coroutine)  # pyright: ignore[reportPrivateUsage]
         return coroutine
 
     if sys.version_info >= (3, 12):
@@ -59,21 +57,27 @@ class AsyncOrchestrationContext:
 
     def __init__(self, context: task.OrchestrationContext) -> None:
         self._context = context
-        self._operations: weakref.WeakSet[Coroutine[Any, Any, Any]] = weakref.WeakSet()
+        # Strong references keep an unstarted operation from being finalized,
+        # and reported as never awaited, before dispatch teardown closes it.
+        self._operations: list[Coroutine[Any, Any, Any]] = []
+        self._operations_prune_at = 64
 
-    @contextmanager
-    def _closing_unstarted_operations(self) -> Generator[None, None, None]:
-        """Close operation coroutines that never started once dispatch teardown ends.
+    def _track_operation(self, operation: Coroutine[Any, Any, Any]) -> None:
+        if len(self._operations) >= self._operations_prune_at:
+            # Started operations need no teardown; amortized pruning bounds retention.
+            self._operations = [tracked for tracked in self._operations if _is_unstarted(tracked)]
+            self._operations_prune_at = max(64, 2 * len(self._operations))
+        self._operations.append(operation)
+
+    def _close_unstarted_operations(self) -> None:
+        """Close operation coroutines that never started, during dispatch teardown.
 
         An unstarted coroutine has run none of its body, so closing it schedules
-        nothing. Retaining them during teardown keeps the cancelled orchestrator
-        from finalizing them first and reporting them as never awaited.
+        nothing; releasing its arguments can still run their finalizers.
         """
-        unstarted = [operation for operation in self._operations if _is_unstarted(operation)]
-        try:
-            yield
-        finally:
-            for operation in (*unstarted, *self._operations):
+        while self._operations:
+            operations, self._operations = self._operations, []
+            for operation in operations:
                 if _is_unstarted(operation):
                     operation.close()
 
@@ -318,6 +322,9 @@ class AsyncOrchestrationContext:
         """
         from durabletask.task import when_any
 
+        # Validate before touching the event buffer so a bad call consumes nothing.
+        if timeout is not None and not isinstance(timeout, timedelta):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise TypeError(f"timeout must be a timedelta or None, not {type(timeout).__name__}.")
         event: task.CancellableTask[Any] = self._context.wait_for_external_event(name, data_type=data_type)
         timer: task.TimerTask | None = None
         try:

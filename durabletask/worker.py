@@ -1686,13 +1686,17 @@ class _RuntimeOrchestrationContext(task.OrchestrationContext):
         self._set_next_task(orchestrator.send(None))
 
     def close(self) -> None:
-        if self._async_loop is not None:
+        if self._async_loop is not None or self._async_context is not None:
             self._async_cleanup = True
-            if self._async_context is None:
-                self._async_loop.close()
-                return
-            with self._async_context._closing_unstarted_operations():  # pyright: ignore[reportPrivateUsage]
-                self._async_loop.close()
+            loop = self._async_loop
+            if loop is None:
+                # The orchestrator returned no coroutine; a loop still provides
+                # the cleanup boundary for operations it created.
+                loop = DurableEventLoop(self, is_complete=lambda: self._is_complete, logger=self._logger)
+            async_context = self._async_context
+            loop.close(
+                async_context._close_unstarted_operations  # pyright: ignore[reportPrivateUsage]
+                if async_context is not None else None)
         elif self._generator is not None:
             self._generator.close()
 

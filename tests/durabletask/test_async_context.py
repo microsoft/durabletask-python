@@ -4,6 +4,7 @@
 """Cold coroutine and ownership semantics through the shared replay executor."""
 
 import asyncio
+import functools
 import gc
 import inspect
 import json
@@ -649,3 +650,88 @@ def test_cold_retry_and_call_options_preserve_eager_actions(sub_orchestration: b
     old += fired + [scheduled]
     complete = _completion(_execute(cold, old, [completed]))
     assert json.loads(complete.result.value) == 42
+
+
+@pytest.mark.parametrize("outcome", ["raise", "value"])
+def test_operations_from_async_wrapper_without_coroutine_are_closed(outcome: str) -> None:
+    created: list[Coroutine[Any, Any, Any]] = []
+
+    async def target(ctx: task.AsyncOrchestrationContext, _: Any) -> None:
+        pass
+
+    def body(ctx: task.AsyncOrchestrationContext, _: Any) -> int:
+        created.append(ctx.call_activity("work"))
+        if outcome == "raise":
+            raise ValueError("wrapper failed")
+        return 42
+
+    # A C-implemented wrapper is classified by the async function it names.
+    wrapper = functools.lru_cache(maxsize=None)(body)
+    wrapper.__wrapped__ = target  # type: ignore[attr-defined]
+    complete = _completion(_execute(wrapper, [], _start()))
+    assert complete.orchestrationStatus == pb.ORCHESTRATION_STATUS_FAILED
+    assert inspect.getcoroutinestate(created[0]) == inspect.CORO_CLOSED
+
+
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+def test_unused_cold_operation_is_closed_without_warning(monkeypatch: pytest.MonkeyPatch) -> None:
+    unraisable: list[Any] = []
+    monkeypatch.setattr(sys, "unraisablehook", unraisable.append)
+
+    async def orchestrator(ctx: task.AsyncOrchestrationContext, _: Any) -> str:
+        pending = ctx.call_activity("never-started")  # noqa: F841
+        return "done"
+
+    result = _execute(orchestrator, [], _start())
+    gc.collect()
+    assert json.loads(_completion(result).result.value) == "done"
+    assert not [action for action in result.actions if action.HasField("scheduleTask")]
+    assert not unraisable
+
+
+def test_unstarted_operation_finalizers_run_on_durable_loop_under_host_loop() -> None:
+    from durabletask.internal.asyncio_loop import DurableEventLoop
+
+    observed: list[bool] = []
+    escaped: list[str] = []
+
+    class Probe:
+        def __del__(self) -> None:
+            loop = asyncio.get_running_loop()
+            observed.append(isinstance(loop, DurableEventLoop))
+            loop.call_soon(escaped.append, "callback")
+
+    async def orchestrator(ctx: task.AsyncOrchestrationContext, _: Any) -> None:
+        pending = ctx.call_activity("work", input=Probe())  # noqa: F841
+        await ctx.wait_for_external_event("never")
+
+    async def host() -> None:
+        assert _execute(orchestrator, [], _start()).actions == []
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+    asyncio.run(host())
+    assert observed == [True]
+    assert escaped == []
+
+
+@pytest.mark.parametrize("first", ["value", "go"])
+def test_event_timeout_is_validated_before_buffered_event_is_consumed(first: str) -> None:
+    async def orchestrator(ctx: task.AsyncOrchestrationContext, _: Any) -> list[Any]:
+        observed: list[Any] = []
+        await ctx.wait_for_external_event("go")
+        try:
+            await ctx.wait_for_external_event("value", timeout="typo")  # type: ignore[arg-type]
+        except TypeError as error:
+            observed.append(str(error))
+        observed.append(await ctx.wait_for_external_event("value"))
+        return observed
+
+    events = {
+        "value": helpers.new_event_raised_event("value", '"payload"'),
+        "go": helpers.new_event_raised_event("go", "null"),
+    }
+    second = "go" if first == "value" else "value"
+    complete = _completion(_execute(orchestrator, [], _start() + [events[first], events[second]]))
+    assert json.loads(complete.result.value) == [
+        "timeout must be a timedelta or None, not str.", "payload"]

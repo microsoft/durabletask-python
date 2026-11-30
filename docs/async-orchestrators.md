@@ -107,19 +107,25 @@ its first step starts no durable operation. Operation inputs are not copied:
 mutations made before the coroutine's first step are observed, and relative
 timer delays start from that execution point. Keep or copy inputs accordingly.
 Dropping an operation without awaiting it or wrapping it in a task schedules
-nothing, and Python reports that the coroutine was never awaited.
+nothing. Dispatch teardown closes every operation that has not started yet,
+so Python does not report it as never awaited.
 
 An operation can be created before other awaits and awaited later; it is
-scheduled at its first await, not where it was created. Dispatch teardown
-closes operations that have not started yet, which schedules nothing and does
-not report them as never awaited. To start an operation immediately, wrap it
-with `asyncio.create_task(...)`:
+scheduled at its first await, not where it was created. To start an
+operation concurrently, wrap it with `asyncio.create_task(...)`. The task is
+queued rather than run inline: its durable operation is scheduled the next
+time the orchestrator yields to the loop. In this example the timer is
+scheduled first and the report activity second:
 
 ```python
 pending = asyncio.create_task(ctx.call_activity("report", return_type=str))
 await ctx.create_timer(timedelta(minutes=5))
 summary = await pending
 ```
+
+When the activity must be scheduled before the next statement, use
+`ctx.as_task_context().call_activity(...)`, which schedules immediately and
+returns a durable handle you can await later.
 
 Cold coroutines are single-use, like ordinary Python coroutines. For an
 explicitly started operation with multiple independent waiters, retain its
@@ -148,16 +154,21 @@ approval = eager.wait_for_external_event("approval", data_type=bool)
 deadline = eager.create_timer(timedelta(hours=1))
 winner = await task.when_any([approval, deadline])  # The identical handle wins.
 if winner is approval:
-    deadline.cancel()
+    deadline.cancel()  # Release the losing timer.
     approved = approval.get_result()
 else:
+    approval.cancel()  # Withdraw the losing wait so it cannot take a later event.
     report = asyncio.create_task(ctx.call_activity("report", return_type=str))
     finished = report.done()  # Completion check without waiting.
     summary = await report  # Result, or the operation's failure.
 ```
 
-The losing handle stays inspectable through `is_complete` and, once complete,
-`get_result()`.
+The race owns its losing handle. An abandoned event wait stays first in line
+and consumes the next matching event, so cancel it when the timer wins, and
+cancel the timer when the event wins. For this event-with-deadline pattern,
+`await ctx.wait_for_external_event(..., timeout=...)` withdraws both
+automatically. A losing handle that is not cancelled stays inspectable through
+`is_complete` and, once complete, `get_result()`.
 
 The worker classifies each orchestrator once, when it is registered:
 
