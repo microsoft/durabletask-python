@@ -201,9 +201,10 @@ registration. Existing registration naming requirements still apply.
 Functions async orchestrators use the two-argument shape and receive
 `task.AsyncOrchestrationContext`, as in the other packages. The second argument
 is the orchestration input. Single-argument `async def` orchestrators are not
-supported: the `orchestration_trigger` decorator raises `TypeError` for them.
-The single-argument `df.DurableOrchestrationContext` remains available for
-generator orchestrators.
+supported: the `orchestration_trigger` decorator raises `TypeError` for them,
+and for any `async def` orchestrator that cannot be called with
+`(ctx, input)`. The single-argument `df.DurableOrchestrationContext` remains
+available for generator orchestrators.
 
 Durable HTTP requests use `df.call_http`, which accepts the async context and
 returns a cold coroutine:

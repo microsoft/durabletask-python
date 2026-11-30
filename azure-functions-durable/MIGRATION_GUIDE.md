@@ -219,12 +219,21 @@ async def approval(ctx: task.AsyncOrchestrationContext, _: Any) -> bool:
     approved = handles.wait_for_external_event("approval", data_type=bool)
     deadline = handles.create_timer(timedelta(hours=1))
     winner = await task.when_any([approved, deadline])
-    return winner is approved and approved.get_result()
+    if winner is approved:
+        deadline.cancel()  # Release the losing timer.
+        return approved.get_result()
+    approved.cancel()  # Withdraw the losing wait so it cannot take a later event.
+    return False
 ```
 
-Losing handles are not cancelled; retain and join them when their completion
-matters. See the [async authoring contract](../docs/async-orchestrators.md)
-before changing joins or cancellation behavior in running orchestrations.
+`task.when_any` does not cancel the losing handle. Cancel an abandoned event
+wait, or it stays first in line and consumes the next matching event, and
+cancel an abandoned timer when the event wins. For an event with a deadline,
+`await ctx.wait_for_external_event(..., timeout=...)` withdraws both
+automatically. Other losing operations, such as activities, keep running;
+retain and join them when their completion matters. See the
+[async authoring contract](../docs/async-orchestrators.md) before changing
+joins or cancellation behavior in running orchestrations.
 
 ### Retry policy mapping
 

@@ -43,6 +43,10 @@ stable status, subject to backend support. See the
 
 ### Async Orchestrators
 
+> [!NOTE]
+> Async orchestrators are in preview. Their API and replay behavior may change
+> before general availability.
+
 All three packages support `async def` orchestrators and nested async helpers.
 Existing generator orchestrators continue to work.
 

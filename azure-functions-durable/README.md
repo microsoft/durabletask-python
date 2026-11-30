@@ -110,6 +110,10 @@ These compatibility paths remain supported.
 
 ## Async orchestrators
 
+> [!NOTE]
+> Async orchestrators are in preview. Their API and replay behavior may change
+> before general availability.
+
 Async orchestrators use the same two-argument shape as the core SDK and Durable
 Task Scheduler provider. They receive `task.AsyncOrchestrationContext` and the
 orchestration input:
@@ -139,21 +143,30 @@ async def approval(ctx: task.AsyncOrchestrationContext, _: Any) -> bool:
     approved = handles.wait_for_external_event("approval", data_type=bool)
     deadline = handles.create_timer(timedelta(hours=1))
     winner = await task.when_any([approved, deadline])
-    return winner is approved and approved.get_result()
+    if winner is approved:
+        deadline.cancel()  # Release the losing timer.
+        return approved.get_result()
+    approved.cancel()  # Withdraw the losing wait so it cannot take a later event.
+    return False
 ```
 
 Durable operations on the async context are cold coroutines. Compose branches
 with `asyncio.gather` or `asyncio.TaskGroup`; `asyncio.sleep` and timeouts use
 durable timers. For races, schedule eager handles through
 `ctx.as_task_context()` and pass them to `task.when_any`, which returns the
-identical winning handle. `handle.wait()` creates an independently cancellable
+identical winning handle. `task.when_any` does not cancel the losing handle:
+cancel an abandoned event wait so it cannot consume the next matching event,
+and cancel an abandoned timer. For an event with a deadline,
+`await ctx.wait_for_external_event(..., timeout=...)` withdraws both
+automatically. `handle.wait()` creates an independently cancellable
 waiter for an eager handle. Generator orchestrators remain supported, including
 mixed-style sub-orchestrations.
 
 Single-argument `async def` orchestrators are not supported. The
-`orchestration_trigger` decorator raises `TypeError` for them. The
-single-argument `df.DurableOrchestrationContext` remains available for
-generator orchestrators.
+`orchestration_trigger` decorator raises `TypeError` for them, and for any
+`async def` orchestrator that cannot be called with `(ctx, input)`, such as one
+with additional required parameters. The single-argument
+`df.DurableOrchestrationContext` remains available for generator orchestrators.
 
 The [shared async contract](../docs/async-orchestrators.md) defines the supported
 API subset, cancellation, per-dispatch `finally`/async-generator cleanup,
