@@ -195,27 +195,35 @@ The dispatch-local loop supports FIFO ready callbacks, local futures and tasks,
 `asyncio.create_task`, `asyncio.gather`, `asyncio.sleep`, `asyncio.TaskGroup`,
 and `asyncio.timeout` / `timeout_at`.
 `asyncio.wait_for` uses the same task/future scheduling and durable timers.
+On Python 3.11, `asyncio.wait_for` can swallow a cancellation: if the awaited
+operation completes and the waiting task is cancelled before it resumes,
+`wait_for` returns the result instead of raising `CancelledError`. The
+cancelled branch keeps running and can schedule more durable work. Python 3.12+
+raises `CancelledError`. On Python 3.11, use `asyncio.timeout()` when
+cancellation must stop the branch.
 Third-party async libraries are not part of this compatibility contract, even
 when individual code paths happen to use supported asyncio primitives.
 
 Create branches from ordered inputs. Ready work follows FIFO scheduling;
 history completions are delivered in history order, draining ready work after
 each completion. Task-group cancellation wakeups are ordered by local task
-creation, not set/object-hash iteration. Local tasks are dispatch resources,
+creation, not set/object-hash iteration, and keep their FIFO position relative
+to other ready callbacks. Local tasks are dispatch resources,
 not new durable instances. Create them with `asyncio.create_task` or a task
 group; do not construct `asyncio.Task` directly, because such tasks are not
 tracked by the dispatch and are not cancelled or cleaned up with it.
 
 `loop.time()` uses seconds from a fixed UTC epoch and the current orchestration
 clock, never machine monotonic time. `loop.call_at` and `call_later` schedule
-durable timers for future finite deadlines. Timer conversion rounds up when
-necessary so a durable timer does not precede its floating-point deadline.
+durable timers for future finite deadlines. `call_at` rounds its
+floating-point deadline up to the next microsecond when necessary, so a durable
+timer never precedes it. `call_later` (and so `asyncio.sleep`) rounds a
+positive relative delay up to whole microseconds and adds it to the exact
+orchestration time.
 Core/Functions long timers reuse the existing chunking; Azure Managed retains
 its native long timers. Past deadlines are ready callbacks. `sleep(0)` yields
-to ready coroutines without a durable timer. Delays below the resolution of
-`loop.time()` (about 238 nanoseconds at current dates) are effectively zero.
-Clock advancement and timers require history events, not elapsed time in the
-worker.
+to ready coroutines without a durable timer. Clock advancement and timers
+require history events, not elapsed time in the worker.
 
 > [!WARNING]
 > This is not a general-purpose asyncio event loop. External network/storage

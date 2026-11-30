@@ -796,3 +796,122 @@ def test_identical_timer_callbacks_complete_and_cancel_independently(cancelled: 
         else:
             assert json.loads(_completion(result).result.value) == len(remaining)
         old += new
+
+
+@pytest.mark.parametrize("kind", ["wait_for", "timeout"])
+def test_cancellation_racing_local_completion_in_timed_wait(kind: str) -> None:
+    async def orchestrator(ctx: task.OrchestrationContext, _: Any) -> str:
+        loop = asyncio.get_running_loop()
+        gate: asyncio.Future[int] = loop.create_future()
+
+        async def waiter() -> None:
+            if kind == "wait_for":
+                await asyncio.wait_for(gate, timeout=10)
+            else:
+                async with asyncio.timeout(10):
+                    await gate
+            await ctx.call_activity("after")
+
+        branch = asyncio.create_task(waiter())
+        await ctx.call_activity("trigger")
+        # The completion resolves the local future and cancels its waiter in one step.
+        gate.set_result(1)
+        branch.cancel()
+        try:
+            await branch
+        except asyncio.CancelledError:
+            return "cancelled"
+        return "finished"
+
+    old = _start() + [helpers.new_task_scheduled_event(1, "trigger")]
+    result = _execute(orchestrator, old, [helpers.new_task_completed_event(1, "null")])
+    if kind == "wait_for" and sys.version_info < (3, 12):
+        # CPython 3.11's wait_for returns the completed result instead of
+        # raising CancelledError, so the cancelled branch keeps running.
+        assert [(a.id, a.scheduleTask.name) for a in result.actions if a.HasField("scheduleTask")] == [
+            (3, "after")]
+    else:
+        assert json.loads(_completion(result).result.value) == "cancelled"
+
+
+def test_cancellation_wakeup_keeps_fifo_order_with_later_callbacks() -> None:
+    async def orchestrator(ctx: task.OrchestrationContext, _: Any) -> None:
+        loop = asyncio.get_running_loop()
+
+        async def child() -> None:
+            try:
+                await ctx.wait_for_external_event("never")
+            finally:
+                ctx.call_activity("child-finally")
+
+        branch = asyncio.create_task(child())
+        await ctx.call_activity("first")
+        branch.cancel()
+        loop.call_soon(ctx.call_activity, "callback")
+        try:
+            await branch
+        except asyncio.CancelledError:
+            pass
+        await ctx.call_activity("last")
+
+    old = _start() + [helpers.new_task_scheduled_event(1, "first")]
+    new = [helpers.new_task_completed_event(1, "null")]
+    expected = [(2, "child-finally"), (3, "callback"), (4, "last")]
+    for _ in range(3):
+        result = _execute(orchestrator, old, new)
+        assert [(a.id, a.scheduleTask.name) for a in result.actions] == expected
+
+
+@pytest.mark.parametrize("delay", [1.0000001, 0.0000001, 2.0000004])
+def test_call_later_rounds_relative_delay_up_from_exact_clock(delay: float) -> None:
+    async def orchestrator(ctx: task.OrchestrationContext, _: Any) -> None:
+        await asyncio.sleep(delay)
+
+    actions = _execute(orchestrator, [], _start()).actions
+    assert len(actions) == 1
+    with localcontext() as exact:
+        exact.prec = 400
+        delay_us = int((Decimal(delay) * 1_000_000).to_integral_value(rounding=ROUND_CEILING))
+    assert actions[0].createTimer.fireAt.ToDatetime() == NOW + timedelta(microseconds=delay_us)
+
+
+class _CountingFuture(asyncio.Future[Any]):
+    comparisons = 0
+
+    def __eq__(self, other: object) -> bool:
+        _CountingFuture.comparisons += 1
+        return self is other
+
+    __hash__ = asyncio.Future.__hash__
+
+
+@pytest.mark.parametrize("count", [64, 1024])
+def test_shared_handle_waiter_removal_is_constant_time(
+        count: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(DurableEventLoop, "create_future", lambda self: _CountingFuture(loop=self))
+    _CountingFuture.comparisons = 0
+
+    async def orchestrator(ctx: task.OrchestrationContext, _: Any) -> list[int]:
+        shared = ctx.call_activity("shared", return_type=int)
+        abandoned = [asyncio.create_task(shared.wait()) for _ in range(count)]
+        await asyncio.sleep(0)
+        # Withdraw the newest waiter first, one step at a time.
+        for waiter in reversed(abandoned):
+            waiter.cancel()
+            await asyncio.sleep(0)
+        await asyncio.gather(*abandoned, return_exceptions=True)
+        order: list[int] = []
+
+        async def borrow(index: int) -> int:
+            value = await shared
+            order.append(index)
+            return value + index
+
+        values = await asyncio.gather(*(borrow(index) for index in range(count)))
+        assert order == list(range(count))
+        return values[:3]
+
+    old = _start() + [helpers.new_task_scheduled_event(1, "shared")]
+    result = _execute(orchestrator, old, [helpers.new_task_completed_event(1, "10")])
+    assert json.loads(_completion(result).result.value) == [10, 11, 12]
+    assert _CountingFuture.comparisons < count

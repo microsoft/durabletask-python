@@ -131,6 +131,19 @@ class _DurableTimerHandle(asyncio.TimerHandle):
             self.durable_timer.cancel()
 
 
+class _CancelBatch:
+    """Task-cancellation wakeups queued by one loop step.
+
+    The batch holds the ready-queue position of its first wakeup, so later
+    callbacks cannot overtake it, while its wakeups run in task-creation order.
+    """
+
+    __slots__ = ("entries",)
+
+    def __init__(self) -> None:
+        self.entries: list[tuple[int, int, asyncio.Handle]] = []
+
+
 class DurableEventLoop(asyncio.AbstractEventLoop):
     """A FIFO microtask loop; it never polls a selector or advances wall time.
 
@@ -145,12 +158,13 @@ class DurableEventLoop(asyncio.AbstractEventLoop):
         self.ctx = ctx
         self._is_complete = is_complete
         self._logger = logger or logging.getLogger(__name__)
-        self._ready: deque[asyncio.Handle] = deque()
-        self._cancel_ready: list[tuple[int, int, asyncio.Handle]] = []
+        self._ready: deque[asyncio.Handle | _CancelBatch] = deque()
+        self._cancel_batch: _CancelBatch | None = None
         self._tasks: dict[asyncio.Task[Any], int] = {}
         self._task_sequence = 0
         self.cancelling_task: asyncio.Task[Any] | None = None
-        self._waits: dict[int, tuple[task.Task[Any], list[asyncio.Future[Any]]]] = {}
+        # Insertion-ordered waiters per durable task: FIFO delivery, O(1) removal.
+        self._waits: dict[int, tuple[task.Task[Any], dict[asyncio.Future[Any], None]]] = {}
         self._observers: dict[int, _CompletionObserver] = {}
         self._completions: deque[Callable[[], None]] = deque()
         self._timers: dict[_DurableTimerHandle, _CompletionObserver] = {}
@@ -224,7 +238,11 @@ class DurableEventLoop(asyncio.AbstractEventLoop):
                 self.cancelling_task, getattr(self.cancelling_task, "_sequence", self._task_sequence))
             if isinstance(owner, asyncio.Task):
                 index = self._tasks.get(cast(asyncio.Task[Any], owner), index)
-            self._cancel_ready.append((index, len(self._cancel_ready), handle))
+            batch = self._cancel_batch
+            if batch is None:
+                batch = self._cancel_batch = _CancelBatch()
+                self._ready.append(batch)
+            batch.entries.append((index, len(batch.entries), handle))
         else:
             self._ready.append(handle)
         return handle
@@ -235,7 +253,12 @@ class DurableEventLoop(asyncio.AbstractEventLoop):
     ) -> asyncio.TimerHandle:
         if not math.isfinite(delay):
             raise ValueError("Durable delays must be finite.")
-        return self.call_at(self.time() + max(0, delay), callback, *args, context=context)
+        # Round the relative delay up on the exact orchestration clock; adding
+        # it to the float loop time would lose sub-microsecond precision.
+        delay_us = max(0, math.ceil(Fraction(delay) * 1_000_000))
+        deadline_us = (self._now() - _EPOCH) // _MICROSECOND + delay_us
+        return self._schedule_timer(
+            self.time() + max(0, delay), deadline_us, delay_us == 0, callback, args, context)
 
     def call_at(
         self, when: float, callback: Callable[..., Any], *args: Any,
@@ -243,12 +266,19 @@ class DurableEventLoop(asyncio.AbstractEventLoop):
     ) -> asyncio.TimerHandle:
         if not math.isfinite(when):
             raise ValueError("Durable deadlines must be finite.")
-        handle = _DurableTimerHandle(when, callback, args, self, context)
         # Exact rational ceiling: float round-trips can emit a deadline that
         # precedes the requested one by a fraction of a microsecond.
         deadline_us = math.ceil(Fraction(when) * 1_000_000)
         now_us = (self._now() - _EPOCH) // _MICROSECOND
-        if when <= self.time() or deadline_us <= now_us:
+        due = when <= self.time() or deadline_us <= now_us
+        return self._schedule_timer(when, deadline_us, due, callback, args, context)
+
+    def _schedule_timer(
+        self, when: float, deadline_us: int, due: bool, callback: Callable[..., Any],
+        args: tuple[Any, ...], context: contextvars.Context | None,
+    ) -> asyncio.TimerHandle:
+        handle = _DurableTimerHandle(when, callback, args, self, context)
+        if due:
             self._ready.append(handle)
         else:
             if self._closing:
@@ -275,8 +305,8 @@ class DurableEventLoop(asyncio.AbstractEventLoop):
         if durable.is_complete:
             return durable.get_result()
         future = self.create_future()
-        entry = self._waits.setdefault(id(durable), (durable, []))
-        entry[1].append(future)
+        entry = self._waits.setdefault(id(durable), (durable, {}))
+        entry[1][future] = None
         if id(durable) not in self._observers:
             self._observers[id(durable)] = _CompletionObserver(
                 durable, lambda: self._completions.append(lambda: self._complete_wait(durable)))
@@ -284,7 +314,7 @@ class DurableEventLoop(asyncio.AbstractEventLoop):
             return await future
         finally:
             # Cancelling one waiter never cancels a shared durable operation.
-            entry[1].remove(future)
+            entry[1].pop(future, None)
             if not entry[1]:
                 self._waits.pop(id(durable), None)
                 # Dispatch close may already have detached and cleared observers.
@@ -339,10 +369,14 @@ class DurableEventLoop(asyncio.AbstractEventLoop):
             asyncio.tasks._leave_task(previous_loop, previous_task)
         asyncio._set_running_loop(self)
         try:
-            while self._ready or self._cancel_ready:
-                self._ready.extend(handle for _, _, handle in sorted(self._cancel_ready))
-                self._cancel_ready.clear()
-                handle = self._ready.popleft()
+            while self._ready:
+                # Each step's cancellation wakeups form their own batch.
+                self._cancel_batch = None
+                item = self._ready.popleft()
+                if isinstance(item, _CancelBatch):
+                    self._ready.extendleft(handle for _, _, handle in sorted(item.entries, reverse=True))
+                    continue
+                handle = item
                 if not handle.cancelled():
                     handle._run()
                 if self._fatal is not None:
@@ -395,7 +429,7 @@ class DurableEventLoop(asyncio.AbstractEventLoop):
         finally:
             self._closed = True
             self._ready.clear()
-            self._cancel_ready.clear()
+            self._cancel_batch = None
             for observer in (*self._observers.values(), *self._timers.values()):
                 observer.detach()
             self._completions.clear()
