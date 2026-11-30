@@ -540,7 +540,8 @@ def test_unused_async_call_http_is_closed_without_warning(monkeypatch: pytest.Mo
     monkeypatch.setattr(sys, "unraisablehook", unraisable.append)
 
     async def caller(ctx: task.AsyncOrchestrationContext, _: Any) -> str:
-        pending = df.call_http(ctx, "GET", "https://example.com")  # noqa: F841
+        # Created and kept in a local, but never awaited: teardown must close it.
+        _pending = df.call_http(ctx, "GET", "https://example.com")  # noqa: F841
         return "done"
 
     history = _History(caller)
