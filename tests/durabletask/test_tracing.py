@@ -147,6 +147,8 @@ class TestStartSpan:
         spans = otel_setup.get_finished_spans()
         assert len(spans) == 1
         assert spans[0].name == "test-span"
+        assert spans[0].instrumentation_scope is not None
+        assert spans[0].instrumentation_scope.name == "Microsoft.DurableTask"
 
     def test_creates_span_with_attributes(self, otel_setup: InMemorySpanExporter):
         """Should create a span with custom attributes."""
@@ -1719,6 +1721,8 @@ class TestEmitClientSpan:
         s = spans[0]
         assert s.name == "activity:SayHello"
         assert s.kind == trace.SpanKind.CLIENT
+        assert s.instrumentation_scope is not None
+        assert s.instrumentation_scope.name == "Microsoft.DurableTask"
         assert s.attributes is not None
         assert s.attributes[tracing.ATTR_TASK_TYPE] == "activity"
         assert s.attributes[tracing.ATTR_TASK_NAME] == "SayHello"

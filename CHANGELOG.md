@@ -16,6 +16,9 @@ protobuf policies remain supported. See [ID reuse](docs/features.md#orchestratio
 
 FIXED
 
+- Python SDK spans now use the `Microsoft.DurableTask` OpenTelemetry instrumentation
+scope. Update queries, dashboards, and collector filters that use the previous
+`durabletask` scope.
 - Activity and sub-orchestration `retry_timeout` decisions now use replay-safe
 orchestration time, preventing retries from expiring solely because history is
 replayed later. Retry calculations also accept timezone-aware timestamps.
