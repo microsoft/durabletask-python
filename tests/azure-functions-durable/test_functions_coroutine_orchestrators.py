@@ -171,3 +171,34 @@ def test_keyword_only_input_async_orchestrator_is_rejected_actionably() -> None:
     with pytest.raises(TypeError, match="fewer than two positional parameters") as error:
         df.DFApp().orchestration_trigger(context_name="ctx")(keyword_input)
     assert "async def orchestrator(ctx: task.AsyncOrchestrationContext, input)" in str(error.value)
+
+
+@pytest.mark.parametrize("shape", ["keyword-only", "third-positional"])
+def test_async_orchestrator_that_cannot_take_ctx_and_input_is_rejected(shape: str) -> None:
+    async def keyword_only(ctx: task.AsyncOrchestrationContext, value: int, *, required: int) -> int:
+        return value + required
+
+    async def third_positional(ctx: task.AsyncOrchestrationContext, value: int, extra: int) -> int:
+        return value + extra
+
+    orchestrator = keyword_only if shape == "keyword-only" else third_positional
+    for register in (
+            lambda: df.DFApp().orchestration_trigger(context_name="ctx")(orchestrator),
+            lambda: Orchestrator.create(orchestrator)):
+        with pytest.raises(TypeError, match="cannot be called with two positional arguments") as error:
+            register()
+        message = str(error.value)
+        assert ("required" if shape == "keyword-only" else "extra") in message
+        assert "async def orchestrator(ctx: task.AsyncOrchestrationContext, input)" in message
+
+
+def test_async_orchestrator_with_optional_extra_parameters_is_accepted() -> None:
+    async def optional(ctx: task.AsyncOrchestrationContext, value: int, extra: int = 1, *, flag: bool = False) -> int:
+        return value + extra
+
+    async def variadic(ctx: task.AsyncOrchestrationContext, *args: Any) -> int:
+        return len(args)
+
+    for orchestrator in (optional, variadic):
+        builder = df.DFApp().orchestration_trigger(context_name="ctx")(orchestrator)
+        assert builder.build().get_user_function().orchestrator_function is orchestrator

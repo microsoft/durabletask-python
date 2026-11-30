@@ -305,27 +305,39 @@ def accepts_two_positional_args(fn: Callable[..., Any]) -> bool:
 def validate_orchestrator(fn: Callable[..., Any]) -> None:
     """Reject orchestrator shapes the Functions provider does not support.
 
-    An ``async def`` orchestrator that cannot be called with two positional
-    arguments is rejected because the ``DurableOrchestrationContext`` API is
-    synchronous. The function is only inspected, never called, so no coroutine
-    is created.
+    An ``async def`` orchestrator must be callable with two positional
+    arguments ``(ctx, input)``; the ``DurableOrchestrationContext`` API is
+    synchronous, and the host supplies no other arguments. The function is
+    only inspected, never called, so no coroutine is created. Legacy
+    synchronous and generator orchestrators are not checked here.
 
     Raises
     ------
     TypeError
-        If ``fn`` is an async orchestrator with fewer than two positional
-        parameters.
+        If ``fn`` is an async orchestrator that cannot be called with
+        ``(ctx, input)``.
     """
-    if accepts_two_positional_args(fn) or not is_async_callable(fn):
+    if not is_async_callable(fn):
         return
-    name = getattr(fn, "__name__", "orchestrator")
-    raise TypeError(
-        f"Orchestrator '{name}' is an async function with fewer than two positional "
-        "parameters, which is not supported. Declare async orchestrators with two "
-        "positional parameters, for example "
-        "'async def orchestrator(ctx: task.AsyncOrchestrationContext, input)', "
-        "where 'task' is 'durabletask.task'. Single-parameter orchestrators that use "
-        "DurableOrchestrationContext must be generator or regular functions.")
+    try:
+        signature = inspect.signature(fn)
+    except (TypeError, ValueError):
+        # Un-introspectable callables are assumed to accept (ctx, input).
+        return
+    try:
+        signature.bind(object(), object())
+    except TypeError as error:
+        name = getattr(fn, "__name__", "orchestrator")
+        reason = (
+            f"requires arguments the Functions host does not supply ({error})"
+            if accepts_two_positional_args(fn) else "has fewer than two positional parameters")
+        raise TypeError(
+            f"Orchestrator '{name}' is an async function that cannot be called with two positional "
+            f"arguments (ctx, input): it {reason}, which is not supported. Declare async "
+            "orchestrators with two positional parameters, for example "
+            "'async def orchestrator(ctx: task.AsyncOrchestrationContext, input)', "
+            "where 'task' is 'durabletask.task'. Single-parameter orchestrators that use "
+            "DurableOrchestrationContext must be generator or regular functions.") from None
 
 
 def wrap_orchestrator(fn: Callable[..., Any]) -> Callable[..., Any]:

@@ -11,6 +11,7 @@ from typing import Any, TypeVar, overload
 
 from durabletask import task
 from durabletask.async_context import _cold_operation  # pyright: ignore[reportPrivateUsage]
+from durabletask.internal.shared import check_durable_work_allowed
 
 from ..internal.compat.token_source import TokenSource
 from .builtin import BUILTIN_HTTP_POLL_ORCHESTRATOR_NAME
@@ -59,6 +60,7 @@ def schedule_http_request(
         is_raw_str: bool = False,
         retry_options: HttpRetryOptions | None = None) -> task.Task[DurableHttpResponse]:
     """Schedule the built-in durable HTTP sub-orchestration on an eager context."""
+    check_durable_work_allowed(ctx)
     request = _build_request(method, uri, content, headers, token_source, is_raw_str, retry_options)
     return ctx.call_sub_orchestrator(
         BUILTIN_HTTP_POLL_ORCHESTRATOR_NAME, input=request, return_type=DurableHttpResponse)
@@ -75,6 +77,7 @@ async def _call_http_async(
         token_source: TokenSource | None,
         is_raw_str: bool,
         retry_options: HttpRetryOptions | None) -> DurableHttpResponse:
+    check_durable_work_allowed(ctx.as_task_context())
     request = _build_request(method, uri, content, headers, token_source, is_raw_str, retry_options)
     return await ctx.call_sub_orchestrator(
         BUILTIN_HTTP_POLL_ORCHESTRATOR_NAME, input=request, return_type=DurableHttpResponse)
