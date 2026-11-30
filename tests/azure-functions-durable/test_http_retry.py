@@ -494,3 +494,58 @@ def test_call_http_rejects_v1_context() -> None:
     context = df.DurableOrchestrationContext(MagicMock(spec=task.OrchestrationContext))
     with pytest.raises(TypeError, match=r"context\.call_http"):
         df.call_http(context, "GET", "https://example.com")  # type: ignore[call-overload]
+
+
+class _RecordingTokenSource(df.TokenSource):
+    def __init__(self, calls: list[str]) -> None:
+        super().__init__()
+        self.calls = calls
+
+    def to_json(self) -> dict[str, str]:
+        self.calls.append("to_json")
+        return {"resource": "https://example.com", "kind": "AzureManagedIdentity"}
+
+
+@pytest.mark.parametrize("request_shape", ["token", "invalid-content"])
+@pytest.mark.parametrize("context", ["async", "task"])
+def test_call_http_checks_dispatch_teardown_before_building_request(context: str, request_shape: str) -> None:
+    calls: list[str] = []
+    errors: list[BaseException] = []
+    options: dict[str, Any] = (
+        {"token_source": _RecordingTokenSource(calls)} if request_shape == "token"
+        else {"content": 1, "is_raw_str": True})
+
+    async def caller(ctx: task.AsyncOrchestrationContext, _: Any) -> None:
+        try:
+            await ctx.wait_for_external_event("never")
+        finally:
+            try:
+                if context == "async":
+                    await df.call_http(ctx, "POST", "https://example.com", **options)
+                else:
+                    df.call_http(ctx.as_task_context(), "POST", "https://example.com", **options)
+            except Exception as error:
+                errors.append(error)
+
+    history = _History(caller)
+    assert history.actions == []
+    assert calls == []
+    assert [type(error) for error in errors] == [RuntimeError]
+    assert "Dispatch cleanup cannot schedule durable work" in str(errors[0])
+
+
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+def test_unused_async_call_http_is_closed_without_warning(monkeypatch: pytest.MonkeyPatch) -> None:
+    unraisable: list[Any] = []
+    monkeypatch.setattr(sys, "unraisablehook", unraisable.append)
+
+    async def caller(ctx: task.AsyncOrchestrationContext, _: Any) -> str:
+        pending = df.call_http(ctx, "GET", "https://example.com")  # noqa: F841
+        return "done"
+
+    history = _History(caller)
+    gc.collect()
+    completion = history.only_action("completeOrchestration").completeOrchestration
+    assert completion.orchestrationStatus == pb.ORCHESTRATION_STATUS_COMPLETED, completion.failureDetails
+    assert json.loads(completion.result.value) == "done"
+    assert not unraisable
