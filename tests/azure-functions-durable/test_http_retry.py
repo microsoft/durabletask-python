@@ -3,6 +3,7 @@
 
 import base64
 import gc
+import inspect
 import io
 import json
 import sys
@@ -541,7 +542,8 @@ def test_unused_async_call_http_is_closed_without_warning(monkeypatch: pytest.Mo
 
     async def caller(ctx: task.AsyncOrchestrationContext, _: Any) -> str:
         # Created and kept in a local, but never awaited: teardown must close it.
-        _pending = df.call_http(ctx, "GET", "https://example.com")  # noqa: F841
+        pending = df.call_http(ctx, "GET", "https://example.com")
+        assert inspect.getcoroutinestate(pending) == inspect.CORO_CREATED
         return "done"
 
     history = _History(caller)
