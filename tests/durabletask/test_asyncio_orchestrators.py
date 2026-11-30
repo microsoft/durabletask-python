@@ -1600,7 +1600,8 @@ def test_forced_close_runs_finalizer_on_durable_loop_under_host_loop() -> None:
                         try:
                             await asyncio.Future()
                         except asyncio.CancelledError:
-                            pass
+                            # Ignore cancellation so only a forced close ends this branch.
+                            continue
                 finally:
                     loop = asyncio.get_running_loop()
                     observed.append((

@@ -586,7 +586,10 @@ class DurableEventLoop(asyncio.AbstractEventLoop):
                         try:
                             self._force_close(cast(_DurableAsyncTask[Any], future))
                         except BaseException as error:
-                            # Close siblings before propagating process-control exits.
+                            # Deliberately broad: a finalizer can raise SystemExit,
+                            # KeyboardInterrupt, or GeneratorExit. Record it (process-control
+                            # exits take precedence) and keep closing the remaining tasks;
+                            # close() re-raises the recorded failure after cleanup finishes.
                             self._record_cleanup_error(error, "coroutine cleanup")
                             failure = failure or error
                         failure = failure or RuntimeError(
