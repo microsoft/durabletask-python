@@ -16,6 +16,9 @@ Core release and dependency minimum updates are coordinated in the dedicated rel
 
 FIXED
 
+- With the corresponding core `durabletask` SDK update, Azure Managed spans use
+the `Microsoft.DurableTask` OpenTelemetry instrumentation scope. Update queries,
+dashboards, and collector filters that match the previous `durabletask` scope.
 - With the corresponding core SDK update, activity and sub-orchestration
 `retry_timeout` decisions use replay-safe orchestration time rather than
 wall-clock time. See the [core upgrade guidance](../CHANGELOG.md#unreleased)
