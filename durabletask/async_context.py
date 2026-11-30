@@ -79,7 +79,13 @@ class AsyncOrchestrationContext:
             operations, self._operations = self._operations, []
             for operation in operations:
                 if _is_unstarted(operation):
-                    operation.close()
+                    # Python 3.12's close() keeps an unstarted coroutine's
+                    # arguments alive until it is freed. Throwing GeneratorExit
+                    # releases them on every version and runs none of its body.
+                    try:
+                        operation.throw(GeneratorExit)
+                    except GeneratorExit:
+                        pass
 
     @property
     def instance_id(self) -> str:
