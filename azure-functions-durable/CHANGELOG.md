@@ -16,11 +16,13 @@ See [ID reuse](../docs/features.md#orchestration-id-reuse). Core release and
 dependency minimum updates are coordinated in the dedicated release PR.
 - A best-effort background check warns when a Function App's requirements allow
 a future major version, which may introduce replay-breaking changes.
-- Added `async def` orchestrators with the core two-argument shape,
+- Added `async def` orchestrators in preview, with the core two-argument shape,
 `async def orchestrator(ctx: task.AsyncOrchestrationContext, input)`, and
 `df.call_http()` for durable HTTP requests from durabletask orchestration
-contexts. `async def` orchestrators with fewer than two positional parameters
-are not supported and raise `TypeError` when registered.
+contexts. The async orchestrator API and replay behavior may change before
+general availability. `async def` orchestrators that cannot be called with
+`(ctx, input)`, including those with fewer than two positional parameters, are
+not supported and raise `TypeError` when registered.
 Requires a `durabletask` release with async orchestrator support. See the
 [async contract](../docs/async-orchestrators.md) for dispatch cleanup and
 replay/upgrade precautions.

@@ -13,7 +13,8 @@ ADDED
 synchronous and asynchronous orchestration scheduling, including legacy
 `OrchestrationStatus.CANCELED`. Omission preserves backend defaults; existing
 protobuf policies remain supported. See [ID reuse](docs/features.md#orchestration-id-reuse).
-- Added `async def` orchestrators. They receive an `AsyncOrchestrationContext`
+- Added `async def` orchestrators in preview; their API and replay behavior may
+change before general availability. They receive an `AsyncOrchestrationContext`
 whose durable operations are cold coroutines, support durable asyncio timers
 and ordered composition such as `asyncio.gather`, `asyncio.TaskGroup`, and
 `asyncio.timeout`, and offer event waits with owned cancellation and timeouts.
@@ -25,7 +26,8 @@ results. `asyncio.wait` and `asyncio.as_completed` are not supported.
 > Async cleanup can run at every dispatch, including suspension; it is not
 > durable workflow compensation. Converting running orchestrations can alter
 > replay-visible action order, and recorded async histories depend on the
-> Python minor version, so keep it fixed for in-flight instances. See the
+> Python minor version: before upgrading it, drain in-flight instances or keep
+> them on workers pinned to the original version. See the
 > [async contract](docs/async-orchestrators.md) for supported operations and
 > replay and upgrade guidance.
 
