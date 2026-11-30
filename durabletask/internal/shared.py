@@ -6,7 +6,7 @@ import logging
 import warnings
 from collections.abc import Sequence
 from functools import partial
-from typing import Any, TypeAlias
+from typing import Any, TypeAlias, cast
 
 import grpc
 import grpc.aio
@@ -74,41 +74,84 @@ SECURE_PROTOCOLS = ["https://", "grpcs://"]
 INSECURE_PROTOCOLS = ["http://", "grpc://"]
 
 
+_MISSING = object()
+
+
+def _classify_own_code(node: Any) -> tuple[bool | None, Any]:
+    """Return ``(kind, delegate)`` for the code that runs when *node* is called.
+
+    ``kind`` is ``True`` (async), ``False`` (synchronous), or ``None`` when the
+    node's own code cannot be inspected. ``delegate`` is the callable that
+    determines its behavior instead, such as a partial's ``func`` or the
+    ``__call__`` resolved on an instance's type.
+    """
+    if inspect.iscoroutinefunction(node):
+        return True, None
+    if inspect.ismethod(node):
+        return None, node.__func__
+    if inspect.isfunction(node):
+        # A plain ``def`` runs its own code even when it copies an async
+        # function's ``functools.wraps`` metadata, so it is synchronous.
+        return False, None
+    if isinstance(node, partial):
+        return None, node.func
+    if inspect.isbuiltin(node) or inspect.ismethodwrapper(node):
+        return None, None
+    # Python looks up ``__call__`` on the type, ignoring instance attributes.
+    call: Any = next(
+        (vars(klass)["__call__"] for klass in type(node).__mro__ if "__call__" in vars(klass)),
+        None,
+    )
+    if call is None:
+        return None, None
+    call_type: type[object] = type(cast(object, call))
+    get = getattr(call_type, "__get__", None)
+    if get is not None:
+        call = get(call, node, type(node))
+    return None, call
+
+
 def is_async_callable(fn: Any) -> bool:
     """Classify an orchestrator callable as async (``True``) or synchronous.
 
-    Each callable is checked directly before following ``functools.wraps``
-    metadata: coroutine functions are async and generator functions are
-    synchronous, even when they wrap a function of the other kind. Partials and
-    callable instances are resolved through ``func`` and ``__call__``. Only a
-    callable that is neither falls back to the function it wraps.
+    The code that runs when the callable is invoked decides: coroutine
+    functions are async, and any other Python function (including a generator
+    function) is synchronous, even when ``functools.wraps`` copied an async
+    function's metadata onto it. Partials, bound methods, and callable
+    instances are resolved through ``func``, ``__func__``, and the type's
+    ``__call__``. Only a callable whose own code cannot be inspected falls back
+    to the function named by its ``__wrapped__`` attribute.
     """
-    # Keep nodes alive so temporary bound-method IDs cannot be reused.
-    seen: dict[int, Any] = {}
-    wrapped_fallbacks: list[Any] = []
+    # Only nodes on the active traversal path can form a cycle. Values keep
+    # temporary bound methods alive so their IDs are not reused on the path.
+    ancestors: dict[int, Any] = {}
+    # Each frame holds a node and its pending ``__wrapped__`` fallback.
+    frames: list[list[Any]] = []
     node: Any = fn
     while True:
-        if node is None:
-            if not wrapped_fallbacks:
-                return False
-            node = wrapped_fallbacks.pop()
-        identity = id(node)
-        if identity in seen:
-            raise ValueError("wrapper loop when classifying async callable")
-        seen[identity] = node
-        if inspect.iscoroutinefunction(node):
-            return True
-        if inspect.isgeneratorfunction(node) or inspect.isasyncgenfunction(node):
-            return False
-        if hasattr(node, "__wrapped__"):
-            wrapped_fallbacks.append(node.__wrapped__)
-        if isinstance(node, partial):
-            node = node.func
-        elif (inspect.isfunction(node) or inspect.ismethod(node)
-                or inspect.isbuiltin(node) or inspect.ismethodwrapper(node)):
-            node = None
+        if node is not None:
+            identity = id(node)
+            if identity in ancestors:
+                raise ValueError("wrapper loop when classifying async callable")
+            kind, delegate = _classify_own_code(node)
+            if kind is not None:
+                return kind
+            ancestors[identity] = node
+            frames.append([node, getattr(node, "__wrapped__", _MISSING)])
+            node = delegate
+            continue
+        # The current branch is inconclusive: try the nearest pending fallback.
+        while frames:
+            frame = frames[-1]
+            fallback = frame[1]
+            if fallback is not _MISSING:
+                frame[1] = _MISSING
+                node = fallback
+                break
+            frames.pop()
+            del ancestors[id(frame[0])]
         else:
-            node = getattr(node, "__call__", None)
+            return False
 
 
 def _get_legacy_logging_warning_stacklevel() -> int:

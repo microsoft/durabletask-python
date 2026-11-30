@@ -2762,16 +2762,17 @@ class _OrchestrationExecutor:
                 if isinstance(result, CoroutineType) and not is_async:
                     result.close()
                     raise TypeError(
-                        "A synchronous orchestrator returned a coroutine. Declare it with "
-                        "'async def' or use functools.wraps when decorating an async orchestrator."
+                        "A synchronous orchestrator returned a coroutine. Declare the orchestrator, "
+                        "or the decorator wrapper around it, with 'async def'. On Python 3.12+, a "
+                        "synchronous wrapper can instead be marked with inspect.markcoroutinefunction()."
                     )
                 if is_async and not isinstance(result, CoroutineType):
                     if isinstance(result, GeneratorType):
                         result.close()
                     raise TypeError(
-                        "An async orchestrator must return a coroutine. A synchronous wrapper "
-                        "decorated with functools.wraps(async_fn) is classified as async; declare "
-                        "the wrapper with 'async def', or do not copy the async function's metadata."
+                        "An async orchestrator must return a coroutine. A callable classified as "
+                        "async, such as a wrapper marked with inspect.markcoroutinefunction(), must "
+                        "return the coroutine of the orchestrator it wraps."
                     )
                 if isinstance(result, (GeneratorType, CoroutineType)):
                     # Both protocols suspend on durable tasks and finish with StopIteration.

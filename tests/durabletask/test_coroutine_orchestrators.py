@@ -9,9 +9,9 @@ import json
 import logging
 import subprocess
 import sys
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator, Callable, Generator
 from datetime import UTC, datetime, timedelta, timezone
-from functools import partial, update_wrapper, wraps
+from functools import lru_cache, partial, update_wrapper, wraps
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -70,8 +70,8 @@ def test_async_orchestrator_is_dispatched_for_supported_callable_shapes(shape: s
         return value + 1
 
     @wraps(plain)
-    def wrapped(*args: Any, **kwargs: Any) -> Any:
-        return plain(*args, **kwargs)
+    async def wrapped(*args: Any, **kwargs: Any) -> Any:
+        return await plain(*args, **kwargs)
 
     async def with_prefix(prefix: int, ctx: task.OrchestrationContext, value: int) -> int:
         return value + prefix
@@ -98,9 +98,23 @@ def test_async_orchestrator_is_dispatched_for_supported_callable_shapes(shape: s
     assert json.loads(complete.result.value) == 4
 
 
+class _AsyncWrapsSync:
+    def base(self, ctx: task.OrchestrationContext, value: int) -> int:
+        return value + 1
+
+    async def asynchronous(self, ctx: task.OrchestrationContext, value: int) -> int:
+        return self.base(ctx, value)
+
+    async def __call__(self, ctx: task.OrchestrationContext, value: int) -> int:
+        return self.base(ctx, value)
+
+
+update_wrapper(_AsyncWrapsSync.asynchronous, _AsyncWrapsSync.base)
+update_wrapper(_AsyncWrapsSync.__call__, _AsyncWrapsSync.base)
+
+
 @pytest.mark.parametrize("shape", [
-    "function", "partial", "bound-method", "callable", "partial-callable",
-    "async-callable", "nested-callable",
+    "function", "partial", "bound-method", "callable", "partial-callable", "c-wrapper",
 ])
 def test_async_orchestrator_is_recognized_before_its_synchronous_wrapped_function(shape: str) -> None:
     def base(ctx: task.OrchestrationContext, value: int) -> int:
@@ -110,53 +124,133 @@ def test_async_orchestrator_is_recognized_before_its_synchronous_wrapped_functio
     async def asynchronous(ctx: task.OrchestrationContext, value: int) -> int:
         return base(ctx, value)
 
-    @wraps(asynchronous)
-    def traced(ctx: task.OrchestrationContext, value: int) -> Any:
-        return asynchronous(ctx, value)
-
-    class DecoratedCallable:
-        def base(self, ctx: task.OrchestrationContext, value: int) -> int:
-            return value + 1
-
-        async def asynchronous(self, ctx: task.OrchestrationContext, value: int) -> int:
-            return self.base(ctx, value)
-
-        def __call__(self, ctx: task.OrchestrationContext, value: int) -> Any:
-            return self.asynchronous(ctx, value)
-
-    update_wrapper(DecoratedCallable.asynchronous, DecoratedCallable.base)
-    update_wrapper(DecoratedCallable.__call__, DecoratedCallable.asynchronous)
-
-    class AsyncCallable(DecoratedCallable):
-        async def __call__(self, ctx: task.OrchestrationContext, value: int) -> int:
-            return self.base(ctx, value)
-
-    update_wrapper(AsyncCallable.__call__, AsyncCallable.base)
-
-    def wrap_callable(target: task.Orchestrator[Any, Any]) -> task.Orchestrator[Any, Any]:
-        class Wrapper:
-            def __call__(self, ctx: task.OrchestrationContext, value: int) -> Any:
-                return target(ctx, value)
-
-        update_wrapper(Wrapper.__call__, target)
-        return Wrapper()
-
-    decorated = DecoratedCallable()
-    nested: task.Orchestrator[Any, Any] = traced
-    # Each __call__ lookup produces a temporary bound method.
+    # C-implemented wrappers expose no inspectable code, so classification
+    # follows __wrapped__. Each level's __call__ lookup creates a temporary
+    # method-wrapper whose ID can be reused by the next level.
+    c_wrapper: Any = asynchronous
     for _ in range(32):
-        nested = wrap_callable(nested)
+        c_wrapper = lru_cache(maxsize=None)(c_wrapper)
+    instance = _AsyncWrapsSync()
     variants = {
-        "function": traced,
-        "partial": partial(traced),
-        "bound-method": decorated.__call__,
-        "callable": decorated,
-        "partial-callable": partial(decorated),
-        "async-callable": AsyncCallable(),
-        "nested-callable": nested,
+        "function": asynchronous,
+        "partial": partial(asynchronous),
+        "bound-method": instance.asynchronous,
+        "callable": instance,
+        "partial-callable": partial(instance),
+        "c-wrapper": c_wrapper,
     }
     fn = variants[shape]
     assert shared.is_async_callable(fn)
+    complete = _completion(_execute(fn, [], _start()))
+    assert complete.orchestrationStatus == pb.ORCHESTRATION_STATUS_COMPLETED
+    assert json.loads(complete.result.value) == 4
+
+
+class _SyncWrapsAsync:
+    async def asynchronous(self, ctx: task.OrchestrationContext, value: int) -> int:
+        return value + 1
+
+    def __call__(self, ctx: task.OrchestrationContext, value: int) -> Any:
+        return self.asynchronous(ctx, value)
+
+
+update_wrapper(_SyncWrapsAsync.__call__, _SyncWrapsAsync.asynchronous)
+
+
+@pytest.mark.parametrize("shape", [
+    "function", "partial", "bound-method", "callable", "partial-callable",
+])
+def test_synchronous_wrapper_of_async_function_is_synchronous(shape: str) -> None:
+    created: list[Any] = []
+
+    async def asynchronous(ctx: task.OrchestrationContext, value: int) -> int:
+        return value + 1
+
+    @wraps(asynchronous)
+    def traced(ctx: task.OrchestrationContext, value: int) -> Any:
+        coroutine = asynchronous(ctx, value)
+        created.append(coroutine)
+        return coroutine
+
+    class Recording(_SyncWrapsAsync):
+        def asynchronous(self, ctx: task.OrchestrationContext, value: int) -> Any:  # type: ignore[override]
+            coroutine = super().asynchronous(ctx, value)
+            created.append(coroutine)
+            return coroutine
+
+    instance = Recording()
+    variants: dict[str, Any] = {
+        "function": traced,
+        "partial": partial(traced),
+        "bound-method": instance.__call__,
+        "callable": instance,
+        "partial-callable": partial(instance),
+    }
+    fn = variants[shape]
+    assert not shared.is_async_callable(fn)
+    complete = _completion(_execute(fn, [], _start()))
+    assert complete.orchestrationStatus == pb.ORCHESTRATION_STATUS_FAILED
+    assert "synchronous orchestrator returned a coroutine" in complete.failureDetails.errorMessage
+    assert inspect.getcoroutinestate(created[0]) == inspect.CORO_CLOSED
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="inspect.markcoroutinefunction requires Python 3.12+")
+def test_marked_synchronous_wrapper_is_async() -> None:
+    async def asynchronous(ctx: task.OrchestrationContext, value: int) -> int:
+        return value + 1
+
+    @wraps(asynchronous)
+    def wrapper(ctx: task.OrchestrationContext, value: int) -> Any:
+        return asynchronous(ctx, value)
+
+    marked = inspect.markcoroutinefunction(wrapper)  # type: ignore[attr-defined]
+    assert shared.is_async_callable(marked)
+    complete = _completion(_execute(marked, [], _start()))
+    assert json.loads(complete.result.value) == 4
+
+
+def test_synchronous_adapter_returning_generator_replays_as_generator() -> None:
+    async def agent_body(ctx: task.OrchestrationContext, value: int) -> int:
+        return value
+
+    def run_durable(ctx: task.OrchestrationContext, value: int) -> Generator[task.Task[Any], Any, int]:
+        result = yield ctx.call_activity("work", input=value, return_type=int)
+        return result + 1
+
+    @wraps(agent_body)
+    def adapter(ctx: task.OrchestrationContext, value: int) -> Generator[task.Task[Any], Any, int]:
+        return run_durable(ctx, value)
+
+    assert not shared.is_async_callable(adapter)
+    old = _start()
+    actions = _execute(adapter, [], old).actions
+    assert [a.scheduleTask.name for a in actions] == ["work"]
+    old += [helpers.new_task_scheduled_event(1, "work")]
+    complete = _completion(_execute(adapter, old, [helpers.new_task_completed_event(1, "4")]))
+    assert complete.orchestrationStatus == pb.ORCHESTRATION_STATUS_COMPLETED
+    assert json.loads(complete.result.value) == 5
+
+
+@pytest.mark.parametrize("class_kind", ["sync", "async"])
+def test_instance_call_attribute_does_not_change_classification(class_kind: str) -> None:
+    async def async_attribute(ctx: task.OrchestrationContext, value: int) -> int:
+        return value + 1
+
+    def sync_attribute(ctx: task.OrchestrationContext, value: int) -> int:
+        return value + 1
+
+    class SyncCall:
+        def __call__(self, ctx: task.OrchestrationContext, value: int) -> int:
+            return value + 1
+
+    class AsyncCall:
+        async def __call__(self, ctx: task.OrchestrationContext, value: int) -> int:
+            return value + 1
+
+    fn: Any = SyncCall() if class_kind == "sync" else AsyncCall()
+    # Python ignores instance attributes when calling an object.
+    fn.__call__ = async_attribute if class_kind == "sync" else sync_attribute
+    assert shared.is_async_callable(fn) is (class_kind == "async")
     complete = _completion(_execute(fn, [], _start()))
     assert complete.orchestrationStatus == pb.ORCHESTRATION_STATUS_COMPLETED
     assert json.loads(complete.result.value) == 4
@@ -184,15 +278,19 @@ def test_unmarked_synchronous_wrapper_returning_coroutine_is_rejected_and_closed
     assert inspect.getcoroutinestate(created[0]) == inspect.CORO_CLOSED
 
 
-def test_async_classified_wrapper_returning_non_coroutine_is_rejected() -> None:
+def _async_classified_wrapper(result: Callable[[], Any]) -> Any:
     async def async_orchestrator(ctx: task.OrchestrationContext, value: int) -> int:
         return value
 
-    @wraps(async_orchestrator)
-    def wrapper(*args: Any, **kwargs: Any) -> int:
-        return 42
+    # A C-implemented wrapper is classified by the async function it names.
+    wrapper = lru_cache(maxsize=None)(lambda ctx, value: result())
+    wrapper.__wrapped__ = async_orchestrator  # type: ignore[attr-defined]
+    assert shared.is_async_callable(wrapper)
+    return wrapper
 
-    complete = _completion(_execute(wrapper, [], _start()))
+
+def test_async_classified_wrapper_returning_non_coroutine_is_rejected() -> None:
+    complete = _completion(_execute(_async_classified_wrapper(lambda: 42), [], _start()))
     assert complete.orchestrationStatus == pb.ORCHESTRATION_STATUS_FAILED
     assert "async orchestrator must return a coroutine" in complete.failureDetails.errorMessage
 
@@ -200,16 +298,12 @@ def test_async_classified_wrapper_returning_non_coroutine_is_rejected() -> None:
 def test_async_classified_wrapper_closes_returned_generator() -> None:
     created: list[Generator[int, None, None]] = []
 
-    async def async_orchestrator(ctx: task.OrchestrationContext, value: int) -> int:
-        return value
+    def generator() -> Generator[int, None, None]:
+        result = (value for value in [42])
+        created.append(result)
+        return result
 
-    @wraps(async_orchestrator)
-    def wrapper(*args: Any, **kwargs: Any) -> Generator[int, None, None]:
-        generator = (value for value in [42])
-        created.append(generator)
-        return generator
-
-    complete = _completion(_execute(wrapper, [], _start()))
+    complete = _completion(_execute(_async_classified_wrapper(generator), [], _start()))
     assert complete.orchestrationStatus == pb.ORCHESTRATION_STATUS_FAILED
     assert "async orchestrator must return a coroutine" in complete.failureDetails.errorMessage
     assert inspect.getgeneratorstate(created[0]) == inspect.GEN_CLOSED
@@ -257,28 +351,41 @@ def test_orchestrator_is_classified_once_at_registration(monkeypatch: pytest.Mon
     assert calls == []
 
 
-def test_cyclic_async_wrapper_is_rejected_at_registration() -> None:
-    def wrapper(ctx: task.OrchestrationContext, value: int) -> int:
-        return value
+def test_wrapped_synchronous_partial_is_not_a_wrapper_loop() -> None:
+    def immediate(prefix: int, ctx: task.OrchestrationContext, value: int) -> int:
+        return value + prefix
 
-    wrapper.__wrapped__ = wrapper  # type: ignore[attr-defined]
+    fn = update_wrapper(partial(immediate, 1), immediate)
+    assert not shared.is_async_callable(fn)
+    complete = _completion(_execute(fn, [], _start()))
+    assert complete.orchestrationStatus == pb.ORCHESTRATION_STATUS_COMPLETED
+    assert json.loads(complete.result.value) == 4
+
+    # A target reached again through __wrapped__ after an inconclusive branch
+    # is shared, not cyclic.
+    assert not shared.is_async_callable(update_wrapper(partial(len), len))
+
+
+def _c_wrapper(fn: Any) -> Any:
+    return lru_cache(maxsize=None)(fn)
+
+
+def test_cyclic_async_wrapper_is_rejected_at_registration() -> None:
+    wrapper = _c_wrapper(lambda ctx, value: value)
+    wrapper.__wrapped__ = wrapper
     with pytest.raises(ValueError, match="wrapper loop"):
         worker._Registry().add_named_orchestrator("test", wrapper)  # pyright: ignore[reportPrivateUsage]
 
 
 def _assert_mixed_wrapper_cycle_fails(shape: str) -> None:
-    def wrapper(ctx: task.OrchestrationContext, value: int) -> int:
-        return value
-
+    wrapper = _c_wrapper(lambda ctx, value: value)
     if shape == "partial":
-        wrapper.__wrapped__ = partial(wrapper)  # type: ignore[attr-defined]
+        wrapper.__wrapped__ = partial(wrapper)
     else:
         class CallableWrapper:
-            def __call__(self, ctx: task.OrchestrationContext, value: int) -> int:
-                return value
+            __call__ = staticmethod(partial(wrapper))
 
-        wrapper.__wrapped__ = CallableWrapper()  # type: ignore[attr-defined]
-        CallableWrapper.__call__.__wrapped__ = partial(wrapper)  # type: ignore[attr-defined]
+        wrapper.__wrapped__ = CallableWrapper()
 
     registry = worker._Registry()  # pyright: ignore[reportPrivateUsage]
     with pytest.raises(ValueError, match="wrapper loop"):
