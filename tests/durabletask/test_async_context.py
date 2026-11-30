@@ -680,7 +680,8 @@ def test_unused_cold_operation_is_closed_without_warning(monkeypatch: pytest.Mon
 
     async def orchestrator(ctx: task.AsyncOrchestrationContext, _: Any) -> str:
         # Created and kept in a local, but never awaited: teardown must close it.
-        _pending = ctx.call_activity("never-started")  # noqa: F841
+        pending = ctx.call_activity("never-started")
+        assert inspect.getcoroutinestate(pending) == inspect.CORO_CREATED
         return "done"
 
     result = _execute(orchestrator, [], _start())
@@ -704,7 +705,8 @@ def test_unstarted_operation_finalizers_run_on_durable_loop_under_host_loop() ->
 
     async def orchestrator(ctx: task.AsyncOrchestrationContext, _: Any) -> None:
         # Created and kept in a local, but never awaited: teardown must close it.
-        _pending = ctx.call_activity("work", input=Probe())  # noqa: F841
+        pending = ctx.call_activity("work", input=Probe())
+        assert inspect.getcoroutinestate(pending) == inspect.CORO_CREATED
         await ctx.wait_for_external_event("never")
 
     async def host() -> None:
