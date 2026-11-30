@@ -1,5 +1,10 @@
 # Async orchestrators
 
+> [!NOTE]
+> Async orchestrators are in preview in core, Azure Managed, and Azure
+> Functions. The documented subset is supported, but its API and replay
+> behavior may change before general availability.
+
 All three packages accept native `async def` orchestrators alongside existing
 synchronous generator orchestrators. Both styles use the same history, action,
 retry, payload, and entity engine. Register the function normally with
@@ -121,17 +126,24 @@ assuming the eager operation was rolled back.
 
 The worker classifies each orchestrator once, when it is registered:
 
-1. A callable that is itself a coroutine function (including partials, bound
-methods, and callable instances whose `__call__` is `async def`) is async.
-2. A callable that is itself a generator function is a generator orchestrator.
-3. Otherwise, a `functools.wraps` wrapper is classified by the function it
-wraps, so a synchronous decorator around an async orchestrator remains async.
-4. Any other callable is synchronous.
+1. A callable is async when the code that runs on call is a coroutine
+function: an `async def` function, a bound method or `functools.partial` of
+one, or an instance whose class defines `__call__` with `async def`. A function
+marked with `inspect.markcoroutinefunction()` (Python 3.12+) is also async.
+2. A callable is synchronous when that code is any other Python function,
+including a generator function, even if `functools.wraps` copied an async
+function's metadata onto it. A synchronous adapter that returns a generator
+therefore keeps generator dispatch.
+3. Only when that code cannot be inspected (for example, a C-implemented
+wrapper) is the callable classified by its `__wrapped__` target. Any other
+callable is synchronous.
 
 Async orchestrators receive an `AsyncOrchestrationContext` and must return a
-coroutine; synchronous orchestrators receive `OrchestrationContext`. An
-unmarked synchronous wrapper returning a coroutine is rejected because it would
-have received the generator context. Cyclic `__wrapped__` chains are rejected at
+coroutine; synchronous orchestrators receive `OrchestrationContext`. Declare a
+decorator's wrapper around an async orchestrator with `async def` (or, on
+Python 3.12+, mark it with `inspect.markcoroutinefunction()`). An unmarked
+synchronous wrapper returning a coroutine is rejected because it would have
+received the generator context. Cyclic `__wrapped__` chains are rejected at
 registration. Existing registration naming requirements still apply.
 
 ## Azure Functions compatibility
@@ -322,9 +334,13 @@ Async-generator *helpers* are closed; async-generator *orchestrators*
 > Recorded histories are coupled to the Python minor version. Python 3.11 and
 > 3.12+ schedule coroutine operands of `asyncio.wait_for()` differently, which
 > can change durable action order inside concurrent branches, and the async
-> context does not normalize arbitrary standard-library scheduling. Keep the
-> Python minor version (and dependencies) fixed for in-flight instances; drain
-> or version affected instances before upgrading. See
+> context does not normalize arbitrary standard-library scheduling. A worker on
+> another minor version can fail to replay an existing history. An orchestration
+> version bump alone does not prevent this: versioning protects existing
+> histories only when workers route them to a compatible runtime. Before
+> upgrading, either drain existing instances, or keep them routed to workers
+> pinned to the original Python minor version and dependencies throughout the
+> rollout. See
 > [#337](https://github.com/microsoft/durabletask-python/issues/337).
 
 Ordinary async helpers rerun during replay. Their return values are not
