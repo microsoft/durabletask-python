@@ -848,10 +848,8 @@ def test_cancellation_wakeup_keeps_fifo_order_with_later_callbacks() -> None:
         await ctx.call_activity("first")
         branch.cancel()
         loop.call_soon(ctx.call_activity, "callback")
-        try:
+        with pytest.raises(asyncio.CancelledError):
             await branch
-        except asyncio.CancelledError:
-            pass
         await ctx.call_activity("last")
 
     old = _start() + [helpers.new_task_scheduled_event(1, "first")]
