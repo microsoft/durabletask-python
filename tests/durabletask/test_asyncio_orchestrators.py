@@ -1503,3 +1503,203 @@ def test_entity_lock_disposal_during_teardown_does_not_schedule_releases(
     assert [action.id for action in actions] == [3, 4, 5]
     assert json.loads(_completion(result).result.value) == 42
     assert "cleanup" not in caplog.text
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+def test_cleanup_reaching_budget_on_final_step_is_not_truncated(
+        extra: int, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    ran: list[int] = []
+
+    async def orchestrator(ctx: task.OrchestrationContext, _: Any) -> None:
+        loop = asyncio.get_running_loop()
+
+        def chain(remaining: int) -> None:
+            ran.append(remaining)
+            if remaining:
+                loop.call_soon(chain, remaining - 1)
+
+        async def branch() -> None:
+            try:
+                await ctx.wait_for_external_event("never")
+            finally:
+                loop.call_soon(chain, 20)
+
+        asyncio.create_task(branch())
+        await ctx.call_activity("wait")
+
+    steps: list[int] = []
+    drain = DurableEventLoop._drain  # pyright: ignore[reportPrivateUsage]
+
+    def recording_drain(self: DurableEventLoop, cleanup_limit: int | None = None) -> int:
+        result = drain(self, cleanup_limit)
+        steps.append(result)
+        return result
+
+    monkeypatch.setattr(DurableEventLoop, "_drain", recording_drain)
+    _execute(orchestrator, [], _start())
+    # The first cleanup drain's step count is exactly what the cleanup needs.
+    needed = steps[1]
+    assert len(ran) == 21 and "did not quiesce" not in caplog.text
+    ran.clear()
+    caplog.clear()
+    monkeypatch.setattr(DurableEventLoop, "_cleanup_budget", lambda self: needed - extra)
+    _execute(orchestrator, [], _start())
+    assert ("did not quiesce" in caplog.text) is bool(extra)
+    assert (len(ran) == 21) is not bool(extra)
+
+
+def test_async_generator_sweep_inspects_each_generator_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    lookups = 0
+
+    class CountingDict(dict[int, Any]):
+        def get(self, key: int, default: Any = None) -> Any:
+            nonlocal lookups
+            lookups += 1
+            return super().get(key, default)
+
+    sweep = DurableEventLoop._close_asyncgens  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(
+        DurableEventLoop, "_close_asyncgens", lambda self, closed: sweep(self, CountingDict(closed)))
+    initial, chained = 400, 40
+    closed: list[int] = []
+
+    async def orchestrator(ctx: task.OrchestrationContext, _: Any) -> None:
+        async def resource(index: int) -> AsyncIterator[int]:
+            try:
+                yield index
+            finally:
+                if initial <= index < initial + chained - 1:
+                    await anext(resource(index + 1))
+                closed.append(index)
+
+        generators = [resource(index) for index in range(initial)]
+        for generator in generators:
+            await anext(generator)
+        await anext(resource(initial))
+        await ctx.call_activity("wait")
+
+    _execute(orchestrator, [], _start())
+    assert sorted(closed) == list(range(initial + chained))
+    assert lookups < 2 * (initial + chained)
+
+
+def test_forced_close_runs_finalizer_on_durable_loop_under_host_loop() -> None:
+    marker: ContextVar[str] = ContextVar("marker", default="unset")
+    observed: list[tuple[bool, str, bool]] = []
+    escaped: list[str] = []
+
+    async def orchestrator(ctx: task.OrchestrationContext, _: Any) -> None:
+        marker.set("orchestration")
+
+        async def stubborn() -> None:
+            try:
+                await ctx.wait_for_external_event("never")
+            finally:
+                try:
+                    while True:
+                        try:
+                            await asyncio.Future()
+                        except asyncio.CancelledError:
+                            pass
+                finally:
+                    loop = asyncio.get_running_loop()
+                    observed.append((
+                        isinstance(loop, DurableEventLoop), marker.get(),
+                        asyncio.current_task() is not None))
+                    loop.call_soon(escaped.append, "callback")
+
+        asyncio.create_task(stubborn())
+        await ctx.call_activity("wait")
+
+    async def host() -> None:
+        marker.set("host")
+        actions = _execute(orchestrator, [], _start()).actions
+        assert [action.scheduleTask.name for action in actions] == ["wait"]
+        assert marker.get() == "host"
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+    asyncio.run(host())
+    assert observed == [(True, "orchestration", True)]
+    assert escaped == []
+
+
+def test_running_async_generator_is_closed_after_its_anext_stops() -> None:
+    cleaned: list[str] = []
+
+    async def orchestrator(ctx: task.OrchestrationContext, _: Any) -> None:
+        release = asyncio.Event()
+
+        async def releaser() -> AsyncIterator[int]:
+            try:
+                yield 0
+            finally:
+                release.set()
+                cleaned.append("releaser")
+
+        async def stubborn() -> AsyncIterator[int]:
+            try:
+                yield 0
+                try:
+                    await ctx.wait_for_external_event("never")
+                except asyncio.CancelledError:
+                    await release.wait()
+                yield 1
+            finally:
+                cleaned.append("stubborn")
+
+        first, second = releaser(), stubborn()
+        await anext(first)
+        await anext(second)
+        asyncio.create_task(anext(second))
+        await ctx.call_activity("wait")
+
+    actions = _execute(orchestrator, [], _start()).actions
+    assert [action.scheduleTask.name for action in actions] == ["wait"]
+    assert cleaned == ["releaser", "stubborn"]
+
+
+def test_cleanup_records_task_failure_before_later_callback_failure() -> None:
+    class CleanupAbort(BaseException):
+        pass
+
+    def later() -> None:
+        raise GeneratorExit("later")
+
+    async def orchestrator(ctx: task.OrchestrationContext, _: Any) -> None:
+        async def branch() -> None:
+            try:
+                await ctx.wait_for_external_event("never")
+            finally:
+                asyncio.get_running_loop().call_soon(later)
+                raise CleanupAbort("first")
+
+        asyncio.create_task(branch())
+        await ctx.call_activity("wait")
+
+    complete = _completion(_execute(orchestrator, [], _start()))
+    assert complete.orchestrationStatus == pb.ORCHESTRATION_STATUS_FAILED
+    assert complete.failureDetails.errorType.endswith("CleanupAbort")
+
+
+@pytest.mark.parametrize("buffered", [False, True])
+def test_teardown_cannot_wait_for_or_consume_external_events(buffered: bool) -> None:
+    errors: list[str] = []
+
+    async def orchestrator(ctx: task.OrchestrationContext, _: Any) -> None:
+        async def branch() -> None:
+            try:
+                await ctx.wait_for_external_event("never")
+            finally:
+                try:
+                    ctx.wait_for_external_event("approval")
+                except RuntimeError as error:
+                    errors.append(str(error))
+
+        asyncio.create_task(branch())
+        await ctx.call_activity("wait")
+
+    new = _start() + ([helpers.new_event_raised_event("approval", '"yes"')] if buffered else [])
+    actions = _execute(orchestrator, [], new).actions
+    assert [action.scheduleTask.name for action in actions] == ["wait"]
+    assert len(errors) == 1 and "Dispatch cleanup cannot" in errors[0]

@@ -11,9 +11,11 @@ Private asyncio dependencies (verified against the supported Python versions):
   detect durable, foreign, or absent loops without raising.
 - ``asyncio.tasks._enter_task`` / ``asyncio.tasks._leave_task``: suspend and
   restore the host's current task while draining, so asyncio does not see two
-  tasks running on one thread.
+  tasks running on one thread, and mark a task current while its coroutine is
+  force-closed.
 - ``asyncio.Handle._run``: run a ready callback with asyncio's own context and
-  exception-handler semantics.
+  exception-handler semantics. ``asyncio.Handle._callback`` identifies the
+  task a callback steps, so cleanup failures are recorded in execution order.
 - ``asyncio.Task._log_traceback``: report unobserved local-task failures during
   dispatch cleanup without marking them as retrieved, and keep such tasks
   tracked until then.
@@ -28,6 +30,7 @@ Private asyncio dependencies (verified against the supported Python versions):
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import logging
 import math
@@ -75,7 +78,9 @@ class _DurableAsyncTask(asyncio.Task[T]):
         context: contextvars.Context | None,
     ) -> None:
         self._sequence = sequence
-        super().__init__(coro, loop=loop, name=name, context=context)
+        # Task.get_context() is Python 3.12+; keep the context for forced closes.
+        self.durable_context = context if context is not None else contextvars.copy_context()
+        super().__init__(coro, loop=loop, name=name, context=self.durable_context)
 
     def __hash__(self) -> int:
         # Load-bearing for replay determinism: TaskGroup keeps its children in a
@@ -184,6 +189,7 @@ class DurableEventLoop(asyncio.AbstractEventLoop):
         self._fatal: BaseException | None = None
         self._cleanup_failure: BaseException | None = None
         self._cleanup_truncated = False
+        self._reported_tasks: set[asyncio.Task[Any]] = set()
         self._root: asyncio.Task[Any] | None = None
 
     def _now(self) -> datetime:
@@ -380,7 +386,9 @@ class DurableEventLoop(asyncio.AbstractEventLoop):
     def _has_durable_work(self) -> bool:
         return any(not durable.is_complete for durable, _ in self._waits.values()) or bool(self._timers)
 
-    def _drain(self, cleanup_limit: int | None = None) -> int:
+    @contextlib.contextmanager
+    def _activated(self) -> Generator[None, None, None]:
+        """Install this loop, no current host task, and its async-generator hooks."""
         previous_loop = asyncio._get_running_loop()
         previous_task = asyncio.current_task(previous_loop) if previous_loop is not None else None
         previous_hooks = sys.get_asyncgen_hooks()
@@ -389,6 +397,15 @@ class DurableEventLoop(asyncio.AbstractEventLoop):
         asyncio._set_running_loop(self)
         sys.set_asyncgen_hooks(firstiter=self._asyncgen_firstiter, finalizer=self._asyncgen_finalizer)
         try:
+            yield
+        finally:
+            sys.set_asyncgen_hooks(*previous_hooks)
+            asyncio._set_running_loop(previous_loop)
+            if previous_task is not None and previous_loop is not None:
+                asyncio.tasks._enter_task(previous_loop, previous_task)
+
+    def _drain(self, cleanup_limit: int | None = None) -> int:
+        with self._activated():
             steps = 0
             if cleanup_limit is None:
                 cleanup_limit = self._cleanup_budget()
@@ -401,13 +418,18 @@ class DurableEventLoop(asyncio.AbstractEventLoop):
                     continue
                 handle = item
                 if not handle.cancelled():
+                    owner = getattr(handle._callback, "__self__", None)
+                    raised: BaseException | None = None
                     try:
                         handle._run()
                     except BaseException as error:
                         if not self._closing:
                             raise
                         # Defer all exits until other cleanup tasks have drained.
+                        raised = error
                         self._record_cleanup_error(error)
+                    if self._closing and isinstance(owner, _DurableAsyncTask):
+                        self._record_task_failure(cast(_DurableAsyncTask[Any], owner), raised)
                 if self._fatal is not None:
                     error, self._fatal = self._fatal, None
                     if not self._closing:
@@ -421,14 +443,29 @@ class DurableEventLoop(asyncio.AbstractEventLoop):
                     self._deliver_completions()
                 steps += 1
                 if self._closing and steps >= cleanup_limit:
-                    self._report_unquiesced_cleanup()
+                    # Reaching the budget on the step that empties the queue is not truncation.
+                    if self._ready:
+                        self._report_unquiesced_cleanup()
                     break
             return steps
+
+    def _record_task_failure(self, future: asyncio.Task[Any], raised: BaseException | None = None) -> None:
+        """Record a task that failed during cleanup when its step finishes, in execution order."""
+        if not future.done() or future in self._reported_tasks:
+            return
+        self._reported_tasks.add(future)
+        if not future.cancelled():
+            error = future.exception()
+            if error is not None and error is not raised:
+                self._record_cleanup_error(error, "task cleanup")
+
+    def _force_close(self, future: _DurableAsyncTask[Any]) -> None:
+        """Close a task that ignored cancellation, as that task and in its context."""
+        asyncio.tasks._enter_task(self, future)
+        try:
+            future.durable_context.run(future.get_coro().close)
         finally:
-            sys.set_asyncgen_hooks(*previous_hooks)
-            asyncio._set_running_loop(previous_loop)
-            if previous_task is not None and previous_loop is not None:
-                asyncio.tasks._enter_task(previous_loop, previous_task)
+            asyncio.tasks._leave_task(self, future)
 
     def _asyncgen_firstiter(self, generator: Any) -> None:
         if len(self._asyncgens) >= self._asyncgen_prune_at:
@@ -473,23 +510,46 @@ class DurableEventLoop(asyncio.AbstractEventLoop):
 
     def _close_asyncgens(self, closed: dict[int, Any]) -> None:
         # Closing one generator may first-iterate another; sweep until no new generators appear.
-        # Closed generators stay referenced so their ids cannot be reused during cleanup.
+        # Scheduled generators leave the registry, so each pass inspects only new discoveries,
+        # but stay referenced in `closed` so their ids cannot be reused during cleanup.
         steps = 0
         # Cleanup-created tasks and generators must not replenish the sweep's budget.
         limit = self._cleanup_budget()
+        deferred: dict[int, Any] = {}
         while True:
-            pending = [
-                generator for key, generator in self._asyncgens.items() if closed.get(key) is not generator]
-            if not pending:
-                return
-            if steps >= limit:
-                self._report_unquiesced_cleanup()
+            discovered, self._asyncgens = self._asyncgens, {}
+            pending: list[Any] = []
+            for key, generator in {**deferred, **discovered}.items():
+                if closed.get(key) is generator:
+                    continue
+                if generator.ag_running:
+                    # aclose() fails while an anext() is in progress; retry once it stops.
+                    deferred[key] = generator
+                else:
+                    deferred.pop(key, None)
+                    pending.append(generator)
+            if not pending or steps >= limit:
+                # Leave unscheduled generators registered for a later sweep.
+                self._asyncgens.update(deferred)
+                if pending:
+                    self._asyncgens.update((id(generator), generator) for generator in pending)
+                    self._report_unquiesced_cleanup()
                 return
             for generator in pending:
                 closed[id(generator)] = generator
-                self.create_task(generator.aclose())
+                self.create_task(self._aclose_asyncgen(generator, closed))
             # Each drain spends from this sweep's remaining budget.
             steps += max(1, self._drain(limit - steps))
+
+    async def _aclose_asyncgen(self, generator: Any, closed: dict[int, Any]) -> None:
+        try:
+            await generator.aclose()
+        except RuntimeError:
+            if not generator.ag_running:
+                raise
+            # Another task resumed the generator first; retry once it stops.
+            closed.pop(id(generator), None)
+            self._asyncgens[id(generator)] = generator
 
     def close(self) -> None:
         if self.is_running():
@@ -500,8 +560,13 @@ class DurableEventLoop(asyncio.AbstractEventLoop):
         self._closing = True
         try:
             completed_at_close = {future for future in self._tasks if future.done()}
-            unobserved_at_close = {
-                future for future in completed_at_close if getattr(future, "_log_traceback", False)}
+            # Failures of tasks that finished before cleanup happened first.
+            for future in completed_at_close:
+                if not future.cancelled() and getattr(future, "_log_traceback", False):
+                    self._reported_tasks.add(future)
+                    error = future.exception()
+                    if error is not None:
+                        self._record_cleanup_error(error, "background task")
             for future in tuple(self._tasks):
                 if not future.done():
                     future.cancel()
@@ -514,21 +579,20 @@ class DurableEventLoop(asyncio.AbstractEventLoop):
             self._drain()
             self._close_asyncgens(closed_asyncgens)
             failure: BaseException | None = self._cleanup_failure
-            for future in tuple(self._tasks):
-                if not future.done():
-                    try:
-                        future.get_coro().close()
-                    except BaseException as error:
-                        # Close siblings before propagating process-control exits.
-                        self._record_cleanup_error(error, "coroutine cleanup")
-                        failure = failure or error
-                    failure = failure or RuntimeError(
-                        "Async cleanup must finish without waiting for durable or external work.")
-                elif not future.cancelled():
-                    error = future.exception()
-                    if error is not None and (future not in completed_at_close or future in unobserved_at_close):
-                        self._record_cleanup_error(
-                            error, "background task" if future in completed_at_close else "task cleanup")
+            # Forced closes run finalizers, so keep this loop and its hooks installed.
+            with self._activated():
+                for future in tuple(self._tasks):
+                    if not future.done():
+                        try:
+                            self._force_close(cast(_DurableAsyncTask[Any], future))
+                        except BaseException as error:
+                            # Close siblings before propagating process-control exits.
+                            self._record_cleanup_error(error, "coroutine cleanup")
+                            failure = failure or error
+                        failure = failure or RuntimeError(
+                            "Async cleanup must finish without waiting for durable or external work.")
+                    elif future not in completed_at_close:
+                        self._record_task_failure(future)
             if self._cleanup_failure is not None:
                 raise self._cleanup_failure
             if failure is not None:
@@ -544,6 +608,7 @@ class DurableEventLoop(asyncio.AbstractEventLoop):
             self._waits.clear()
             self._timers.clear()
             self._tasks.clear()
+            self._reported_tasks.clear()
             self._asyncgens.clear()
 
 

@@ -1854,10 +1854,14 @@ class _RuntimeOrchestrationContext(task.OrchestrationContext):
         return current_actions
 
     def next_sequence_number(self) -> int:
-        if self._async_cleanup:
-            raise RuntimeError("Dispatch cleanup cannot schedule durable work; use normal orchestrator control flow.")
+        self._check_durable_work_allowed()
         self._sequence_number += 1
         return self._sequence_number
+
+    def _check_durable_work_allowed(self) -> None:
+        """Reject durable scheduling, event waits, and event consumption during async teardown."""
+        if self._async_cleanup:
+            raise RuntimeError("Dispatch cleanup cannot schedule durable work; use normal orchestrator control flow.")
 
     @property
     def instance_id(self) -> str:
@@ -2271,6 +2275,8 @@ class _RuntimeOrchestrationContext(task.OrchestrationContext):
         # event with the given name so that we can resume the generator when it
         # arrives. If there are multiple events with the same name, we return
         # them in the order they were received.
+        # Teardown must neither consume a buffered event nor register a new wait.
+        self._check_durable_work_allowed()
         external_event_task: task.CancellableTask[Any] = task.CancellableTask(expected_type=data_type)
         event_name = name.casefold()
         event_list = self._received_events.get(event_name, None)

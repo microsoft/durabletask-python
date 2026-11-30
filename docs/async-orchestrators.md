@@ -320,12 +320,16 @@ Every dispatch reconstructs the coroutine and its local tasks from history.
 After the response and entity-release obligations are snapshotted, teardown
 cancels remaining local tasks, drains cooperative cleanup, closes tracked async
 generators, and disposes the loop. This includes dispatches that suspend,
-continue as new, encounter a history failure, or reject a version.
+continue as new, encounter a history failure, or reject a version. An async
+generator whose `anext()` is still in progress is closed after that step
+finishes. A coroutine that ignores cancellation is closed last, still on the
+dispatch loop and in its task's context.
 
 Local cleanup can await ready work such as `sleep(0)`; it must not wait for new
 durable or external work.
-Scheduling/awaiting durable work during async teardown raises an actionable
-error. Teardown must cooperate with cancellation.
+Scheduling/awaiting durable work, or waiting for or receiving an external
+event, during async teardown raises an actionable error. Teardown must
+cooperate with cancellation.
 
 > [!WARNING]
 > Async teardown is capped at about 10,000 event-loop steps per cleanup phase
