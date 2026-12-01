@@ -132,10 +132,11 @@ class _DurableTimerHandle(asyncio.TimerHandle):
 
 
 class _CancelBatch:
-    """Task-cancellation wakeups queued by one loop step.
+    """Consecutive task-cancellation wakeups queued by one loop step.
 
     The batch holds the ready-queue position of its first wakeup, so later
     callbacks cannot overtake it, while its wakeups run in task-creation order.
+    Any other handle queued after it closes the batch.
     """
 
     __slots__ = ("entries",)
@@ -239,7 +240,9 @@ class DurableEventLoop(asyncio.AbstractEventLoop):
             if isinstance(owner, asyncio.Task):
                 index = self._tasks.get(cast(asyncio.Task[Any], owner), index)
             batch = self._cancel_batch
-            if batch is None:
+            if batch is None or self._ready[-1] is not batch:
+                # Extend a batch only while it is the queue tail, so wakeups
+                # never move ahead of a callback or due timer queued after it.
                 batch = self._cancel_batch = _CancelBatch()
                 self._ready.append(batch)
             batch.entries.append((index, len(batch.entries), handle))

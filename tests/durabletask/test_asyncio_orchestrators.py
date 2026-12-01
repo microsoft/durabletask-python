@@ -834,27 +834,35 @@ def test_cancellation_racing_local_completion_in_timed_wait(kind: str) -> None:
         assert json.loads(_completion(result).result.value) == "cancelled"
 
 
-def test_cancellation_wakeup_keeps_fifo_order_with_later_callbacks() -> None:
+@pytest.mark.parametrize("schedule", ["call_soon", "call_later"])
+def test_cancellation_wakeup_keeps_fifo_order_with_later_callbacks(schedule: str) -> None:
     async def orchestrator(ctx: task.OrchestrationContext, _: Any) -> None:
         loop = asyncio.get_running_loop()
 
-        async def child() -> None:
+        async def child(name: str) -> None:
             try:
                 await ctx.wait_for_external_event("never")
             finally:
-                ctx.call_activity("child-finally")
+                ctx.call_activity(f"{name}-finally")
 
-        branch = asyncio.create_task(child())
-        await ctx.call_activity("first")
-        branch.cancel()
-        loop.call_soon(ctx.call_activity, "callback")
-        with pytest.raises(asyncio.CancelledError):
-            await branch
+        first = asyncio.create_task(child("first"))
+        second = asyncio.create_task(child("second"))
+        await ctx.call_activity("start")
+        first.cancel()
+        if schedule == "call_soon":
+            loop.call_soon(ctx.call_activity, "callback")
+        else:
+            loop.call_later(0, ctx.call_activity, "callback")
+        # A later cancellation must not overtake the callback queued before it.
+        second.cancel()
+        for branch in (first, second):
+            with pytest.raises(asyncio.CancelledError):
+                await branch
         await ctx.call_activity("last")
 
-    old = _start() + [helpers.new_task_scheduled_event(1, "first")]
+    old = _start() + [helpers.new_task_scheduled_event(1, "start")]
     new = [helpers.new_task_completed_event(1, "null")]
-    expected = [(2, "child-finally"), (3, "callback"), (4, "last")]
+    expected = [(2, "first-finally"), (3, "callback"), (4, "second-finally"), (5, "last")]
     for _ in range(3):
         result = _execute(orchestrator, old, new)
         assert [(a.id, a.scheduleTask.name) for a in result.actions] == expected
