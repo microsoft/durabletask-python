@@ -108,7 +108,7 @@ def _classify_own_code(node: Any) -> tuple[bool | None, Any]:
         # Only the inherited ``partial.__call__`` runs ``func``; a subclass
         # override runs its own code.
         return None, node.func
-    if not isinstance(node, partial) and inspect.iscoroutinefunction(node):
+    if not issubclass(type(node), partial) and inspect.iscoroutinefunction(node):
         return True, None
     if call is None:
         return None, None
