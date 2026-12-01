@@ -108,7 +108,9 @@ mutations made before the coroutine's first step are observed, and relative
 timer delays start from that execution point. Keep or copy inputs accordingly.
 Dropping an operation without awaiting it or wrapping it in a task schedules
 nothing. Dispatch teardown closes every operation that has not started yet,
-so Python does not report it as never awaited.
+so Python does not report it as never awaited. Creating an operation while
+that sweep runs, such as from a finalizer of a released argument, raises
+`RuntimeError`.
 
 An operation can be created before other awaits and awaited later; it is
 scheduled at its first await, not where it was created. To start an

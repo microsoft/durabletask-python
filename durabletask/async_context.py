@@ -28,6 +28,10 @@ def _cold_operation(
     """Track each operation coroutine so dispatch teardown can close unstarted ones."""
     @functools.wraps(operation)
     def create(self: AsyncOrchestrationContext, /, *args: P.args, **kwargs: P.kwargs) -> Coroutine[Any, Any, R]:
+        if self._operations_closed:  # pyright: ignore[reportPrivateUsage]
+            # Refuse before allocating a coroutine that nothing would await or close.
+            raise RuntimeError(
+                "Dispatch cleanup cannot create durable operations; use normal orchestrator control flow.")
         coroutine = operation(self, *args, **kwargs)
         self._track_operation(coroutine)  # pyright: ignore[reportPrivateUsage]
         return coroutine
@@ -61,6 +65,7 @@ class AsyncOrchestrationContext:
         # and reported as never awaited, before dispatch teardown closes it.
         self._operations: list[Coroutine[Any, Any, Any]] = []
         self._operations_prune_at = 64
+        self._operations_closed = False
 
     def _track_operation(self, operation: Coroutine[Any, Any, Any]) -> None:
         if len(self._operations) >= self._operations_prune_at:
@@ -73,19 +78,20 @@ class AsyncOrchestrationContext:
         """Close operation coroutines that never started, during dispatch teardown.
 
         An unstarted coroutine has run none of its body, so closing it schedules
-        nothing; releasing its arguments can still run their finalizers.
+        nothing; releasing its arguments can still run their finalizers. New
+        operations are refused first, so those finalizers cannot extend the sweep.
         """
-        while self._operations:
-            operations, self._operations = self._operations, []
-            for operation in operations:
-                if _is_unstarted(operation):
-                    # Python 3.12's close() keeps an unstarted coroutine's
-                    # arguments alive until it is freed. Throwing GeneratorExit
-                    # releases them on every version and runs none of its body.
-                    try:
-                        operation.throw(GeneratorExit)
-                    except GeneratorExit:
-                        pass
+        self._operations_closed = True
+        operations, self._operations = self._operations, []
+        for operation in operations:
+            if _is_unstarted(operation):
+                # Python 3.12's close() keeps an unstarted coroutine's
+                # arguments alive until it is freed. Throwing GeneratorExit
+                # releases them on every version and runs none of its body.
+                try:
+                    operation.throw(GeneratorExit)
+                except GeneratorExit:
+                    pass
 
     @property
     def instance_id(self) -> str:
