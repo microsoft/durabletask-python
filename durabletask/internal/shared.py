@@ -164,6 +164,17 @@ def is_async_callable(fn: Any) -> bool:
             return False
 
 
+def check_durable_work_allowed(ctx: Any) -> None:
+    """Raise if the orchestration dispatch no longer accepts durable work.
+
+    Async dispatch teardown rejects scheduling. Call this before building an
+    operation's request, so teardown fails before user objects are serialized.
+    """
+    check = getattr(ctx, "_check_durable_work_allowed", None)
+    if check is not None:
+        check()
+
+
 def _get_legacy_logging_warning_stacklevel() -> int:
     stacklevel = 1
     frame = inspect.currentframe()
