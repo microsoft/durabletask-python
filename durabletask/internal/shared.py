@@ -5,7 +5,8 @@ import inspect
 import logging
 import warnings
 from collections.abc import Sequence
-from typing import Any, TypeAlias
+from functools import partial
+from typing import Any, TypeAlias, cast
 
 import grpc
 import grpc.aio
@@ -71,6 +72,96 @@ AsyncClientInterceptor: TypeAlias = (
 
 SECURE_PROTOCOLS = ["https://", "grpcs://"]
 INSECURE_PROTOCOLS = ["http://", "grpc://"]
+
+
+_MISSING = object()
+_GENERATOR_CODE_FLAGS = inspect.CO_GENERATOR | inspect.CO_ASYNC_GENERATOR
+
+
+def _classify_own_code(node: Any) -> tuple[bool | None, Any]:
+    """Return ``(kind, delegate)`` for the code that runs when *node* is called.
+
+    ``kind`` is ``True`` (async), ``False`` (synchronous), or ``None`` when the
+    node's own code cannot be inspected. ``delegate`` is the callable that
+    determines its behavior instead, such as a partial's ``func`` or the
+    ``__call__`` resolved on an instance's type.
+    """
+    # ``inspect.iscoroutinefunction`` unwraps methods and partials and honors a
+    # ``markcoroutinefunction`` marker that ``functools.wraps`` can copy, so it
+    # is only consulted once the node itself runs the code being classified.
+    if inspect.isfunction(node):
+        # A generator body runs as a generator even if it copied a coroutine
+        # marker; otherwise a plain ``def`` is async only when marked.
+        if node.__code__.co_flags & _GENERATOR_CODE_FLAGS:
+            return False, None
+        return inspect.iscoroutinefunction(node), None
+    if inspect.ismethod(node):
+        return None, node.__func__
+    if inspect.isbuiltin(node) or inspect.ismethodwrapper(node):
+        return None, None
+    # Python looks up ``__call__`` on the type, ignoring instance attributes.
+    owner, call = next(
+        ((klass, vars(klass)["__call__"]) for klass in type(node).__mro__ if "__call__" in vars(klass)),
+        (None, None),
+    )
+    if owner is partial:
+        # Only the inherited ``partial.__call__`` runs ``func``; a subclass
+        # override runs its own code.
+        return None, node.func
+    if not issubclass(type(node), partial) and inspect.iscoroutinefunction(node):
+        return True, None
+    if call is None:
+        return None, None
+    call_type: type[object] = type(cast(object, call))
+    get = getattr(call_type, "__get__", None)
+    if get is not None:
+        call = get(call, node, type(node))
+    return None, call
+
+
+def is_async_callable(fn: Any) -> bool:
+    """Classify an orchestrator callable as async (``True``) or synchronous.
+
+    The code that runs when the callable is invoked decides: coroutine
+    functions and ``inspect.markcoroutinefunction``-marked plain functions are
+    async, and any other Python function (including a generator function) is
+    synchronous, even when ``functools.wraps`` copied an async function's
+    metadata or marker onto it. Partials, bound methods, and callable
+    instances are resolved through ``func``, ``__func__``, and the type's
+    ``__call__``; a partial subclass that overrides ``__call__`` is resolved
+    through that override. Only a callable whose own code cannot be inspected
+    falls back to the function named by its ``__wrapped__`` attribute.
+    """
+    # Only nodes on the active traversal path can form a cycle. Values keep
+    # temporary bound methods alive so their IDs are not reused on the path.
+    ancestors: dict[int, Any] = {}
+    # Each frame holds a node and its pending ``__wrapped__`` fallback.
+    frames: list[list[Any]] = []
+    node: Any = fn
+    while True:
+        if node is not None:
+            identity = id(node)
+            if identity in ancestors:
+                raise ValueError("wrapper loop when classifying async callable")
+            kind, delegate = _classify_own_code(node)
+            if kind is not None:
+                return kind
+            ancestors[identity] = node
+            frames.append([node, getattr(node, "__wrapped__", _MISSING)])
+            node = delegate
+            continue
+        # The current branch is inconclusive: try the nearest pending fallback.
+        while frames:
+            frame = frames[-1]
+            fallback = frame[1]
+            if fallback is not _MISSING:
+                frame[1] = _MISSING
+                node = fallback
+                break
+            frames.pop()
+            del ancestors[id(frame[0])]
+        else:
+            return False
 
 
 def _get_legacy_logging_warning_stacklevel() -> int:
