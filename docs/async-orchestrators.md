@@ -323,7 +323,8 @@ generators, and disposes the loop. This includes dispatches that suspend,
 continue as new, encounter a history failure, or reject a version. An async
 generator whose `anext()` is still in progress is closed after that step
 finishes. A coroutine that ignores cancellation is closed last, still on the
-dispatch loop and in its task's context.
+dispatch loop and in its task's context; it cannot start a new async generator
+there, because no later sweep could close it.
 
 Local cleanup can await ready work such as `sleep(0)`; it must not wait for new
 durable or external work.

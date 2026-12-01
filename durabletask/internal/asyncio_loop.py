@@ -186,6 +186,8 @@ class DurableEventLoop(asyncio.AbstractEventLoop):
         self._asyncgen_prune_at = 64
         self._closed = False
         self._closing = False
+        # Set once cleanup force-closes tasks; no later sweep can close new work.
+        self._forcing = False
         self._fatal: BaseException | None = None
         self._cleanup_failure: BaseException | None = None
         self._cleanup_truncated = False
@@ -468,6 +470,11 @@ class DurableEventLoop(asyncio.AbstractEventLoop):
             asyncio.tasks._leave_task(self, future)
 
     def _asyncgen_firstiter(self, generator: Any) -> None:
+        if self._forcing:
+            # Refuse before the generator opens a resource that nothing could close.
+            raise RuntimeError(
+                "Async generators cannot start while dispatch cleanup force-closes "
+                "tasks that ignored cancellation.")
         if len(self._asyncgens) >= self._asyncgen_prune_at:
             # Exhausted generators have no cleanup left; amortized pruning bounds retention.
             self._asyncgens = {
@@ -476,7 +483,8 @@ class DurableEventLoop(asyncio.AbstractEventLoop):
         self._asyncgens[id(generator)] = generator
 
     def _asyncgen_finalizer(self, generator: Any) -> None:
-        if not self._closed:
+        # A task created during forced close would never run.
+        if not self._closed and not self._forcing:
             self.create_task(generator.aclose())
 
     def call_exception_handler(self, context: dict[str, Any]) -> None:
@@ -515,19 +523,29 @@ class DurableEventLoop(asyncio.AbstractEventLoop):
         steps = 0
         # Cleanup-created tasks and generators must not replenish the sweep's budget.
         limit = self._cleanup_budget()
+        # aclose() fails while an anext() is in progress, so running generators wait here.
         deferred: dict[int, Any] = {}
-        while True:
-            discovered, self._asyncgens = self._asyncgens, {}
-            pending: list[Any] = []
-            for key, generator in {**deferred, **discovered}.items():
+
+        def ready(candidates: dict[int, Any]) -> list[Any]:
+            found: list[Any] = []
+            for key, generator in candidates.items():
                 if closed.get(key) is generator:
                     continue
                 if generator.ag_running:
-                    # aclose() fails while an anext() is in progress; retry once it stops.
                     deferred[key] = generator
                 else:
                     deferred.pop(key, None)
-                    pending.append(generator)
+                    found.append(generator)
+            return found
+
+        while True:
+            discovered, self._asyncgens = self._asyncgens, {}
+            pending = ready(discovered)
+            if not pending and deferred and steps < limit:
+                # Retry running generators only once no new generator is ready, and
+                # charge the retry to the budget so it cannot repeat without bound.
+                steps += len(deferred)
+                pending = ready(dict(deferred))
             if not pending or steps >= limit:
                 # Leave unscheduled generators registered for a later sweep.
                 self._asyncgens.update(deferred)
@@ -579,6 +597,7 @@ class DurableEventLoop(asyncio.AbstractEventLoop):
             self._drain()
             self._close_asyncgens(closed_asyncgens)
             failure: BaseException | None = self._cleanup_failure
+            self._forcing = True
             # Forced closes run finalizers, so keep this loop and its hooks installed.
             with self._activated():
                 for future in tuple(self._tasks):

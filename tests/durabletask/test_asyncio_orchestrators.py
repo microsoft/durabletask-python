@@ -1548,7 +1548,9 @@ def test_cleanup_reaching_budget_on_final_step_is_not_truncated(
     assert (len(ran) == 21) is not bool(extra)
 
 
-def test_async_generator_sweep_inspects_each_generator_once(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("running", [0, 200])
+def test_async_generator_sweep_inspects_each_generator_once(
+        running: int, monkeypatch: pytest.MonkeyPatch) -> None:
     lookups = 0
 
     class CountingDict(dict[int, Any]):
@@ -1564,23 +1566,75 @@ def test_async_generator_sweep_inspects_each_generator_once(monkeypatch: pytest.
     closed: list[int] = []
 
     async def orchestrator(ctx: task.OrchestrationContext, _: Any) -> None:
+        gate = asyncio.Event()
+
         async def resource(index: int) -> AsyncIterator[int]:
             try:
                 yield index
             finally:
                 if initial <= index < initial + chained - 1:
                     await anext(resource(index + 1))
+                if index == initial + chained - 1:
+                    gate.set()
+                closed.append(index)
+
+        async def gated(index: int) -> AsyncIterator[int]:
+            try:
+                yield index
+                try:
+                    await ctx.wait_for_external_event("never")
+                except asyncio.CancelledError:
+                    # Stay running until the last link of the close chain.
+                    await gate.wait()
+                yield index
+            finally:
                 closed.append(index)
 
         generators = [resource(index) for index in range(initial)]
         for generator in generators:
             await anext(generator)
+        for index in range(initial + chained, initial + chained + running):
+            generator = gated(index)
+            await anext(generator)
+            asyncio.create_task(anext(generator))
         await anext(resource(initial))
         await ctx.call_activity("wait")
 
     _execute(orchestrator, [], _start())
-    assert sorted(closed) == list(range(initial + chained))
-    assert lookups < 2 * (initial + chained)
+    assert sorted(closed) == list(range(initial + chained + running))
+    # Running generators are not rescanned on every link of the chain.
+    assert lookups < 2 * (initial + chained + running)
+
+
+def test_forced_close_cannot_start_async_generators(caplog: pytest.LogCaptureFixture) -> None:
+    opened: list[int] = []
+
+    async def orchestrator(ctx: task.OrchestrationContext, _: Any) -> None:
+        async def resource() -> AsyncIterator[int]:
+            opened.append(1)
+            yield 1
+
+        async def stubborn() -> None:
+            try:
+                await ctx.wait_for_external_event("never")
+            finally:
+                try:
+                    while True:
+                        try:
+                            await asyncio.Future()
+                        except asyncio.CancelledError:
+                            continue
+                finally:
+                    # Runs only on forced close, after the last generator sweep.
+                    await anext(resource())
+
+        asyncio.create_task(stubborn())
+        await ctx.call_activity("wait")
+
+    actions = _execute(orchestrator, [], _start()).actions
+    assert [action.scheduleTask.name for action in actions] == ["wait"]
+    assert opened == []
+    assert "Async generators cannot start while dispatch cleanup force-closes" in caplog.text
 
 
 def test_forced_close_runs_finalizer_on_durable_loop_under_host_loop() -> None:
