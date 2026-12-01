@@ -719,6 +719,43 @@ def test_unstarted_operation_finalizers_run_on_durable_loop_under_host_loop() ->
     assert escaped == []
 
 
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+def test_unstarted_operation_finalizers_cannot_extend_teardown(monkeypatch: pytest.MonkeyPatch) -> None:
+    unraisable: list[Any] = []
+    monkeypatch.setattr(sys, "unraisablehook", unraisable.append)
+    finalized: list[int] = []
+    refused: list[str] = []
+    context: list[task.AsyncOrchestrationContext] = []
+
+    class Link:
+        def __init__(self, remaining: int) -> None:
+            self.remaining = remaining
+
+        def __del__(self) -> None:
+            finalized.append(self.remaining)
+            if self.remaining:
+                try:
+                    context[0].call_activity("work", input=Link(self.remaining - 1))
+                except RuntimeError as error:
+                    refused.append(str(error))
+
+    async def orchestrator(ctx: task.AsyncOrchestrationContext, _: Any) -> None:
+        context.append(ctx)
+        pending = ctx.call_activity("work", input=Link(7))
+        assert inspect.getcoroutinestate(pending) == inspect.CORO_CREATED
+        await ctx.wait_for_external_event("never")
+
+    assert _execute(orchestrator, [], _start()).actions == []
+    gc.collect()
+    # Each finalizer's argument is still released, but the sweep refuses every
+    # follow-up operation before allocating it, so it closes only the original.
+    assert finalized == list(range(7, -1, -1))
+    assert len(refused) == 7
+    assert all("Dispatch cleanup cannot create durable operations" in error for error in refused)
+    assert context[0]._operations == []  # pyright: ignore[reportPrivateUsage]
+    assert not unraisable
+
+
 @pytest.mark.parametrize("first", ["value", "go"])
 def test_event_timeout_is_validated_before_buffered_event_is_consumed(first: str) -> None:
     async def orchestrator(ctx: task.AsyncOrchestrationContext, _: Any) -> list[Any]:
