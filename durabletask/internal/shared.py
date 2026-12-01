@@ -75,6 +75,7 @@ INSECURE_PROTOCOLS = ["http://", "grpc://"]
 
 
 _MISSING = object()
+_GENERATOR_CODE_FLAGS = inspect.CO_GENERATOR | inspect.CO_ASYNC_GENERATOR
 
 
 def _classify_own_code(node: Any) -> tuple[bool | None, Any]:
@@ -85,23 +86,30 @@ def _classify_own_code(node: Any) -> tuple[bool | None, Any]:
     determines its behavior instead, such as a partial's ``func`` or the
     ``__call__`` resolved on an instance's type.
     """
-    if inspect.iscoroutinefunction(node):
-        return True, None
+    # ``inspect.iscoroutinefunction`` unwraps methods and partials and honors a
+    # ``markcoroutinefunction`` marker that ``functools.wraps`` can copy, so it
+    # is only consulted once the node itself runs the code being classified.
+    if inspect.isfunction(node):
+        # A generator body runs as a generator even if it copied a coroutine
+        # marker; otherwise a plain ``def`` is async only when marked.
+        if node.__code__.co_flags & _GENERATOR_CODE_FLAGS:
+            return False, None
+        return inspect.iscoroutinefunction(node), None
     if inspect.ismethod(node):
         return None, node.__func__
-    if inspect.isfunction(node):
-        # A plain ``def`` runs its own code even when it copies an async
-        # function's ``functools.wraps`` metadata, so it is synchronous.
-        return False, None
-    if isinstance(node, partial):
-        return None, node.func
     if inspect.isbuiltin(node) or inspect.ismethodwrapper(node):
         return None, None
     # Python looks up ``__call__`` on the type, ignoring instance attributes.
-    call: Any = next(
-        (vars(klass)["__call__"] for klass in type(node).__mro__ if "__call__" in vars(klass)),
-        None,
+    owner, call = next(
+        ((klass, vars(klass)["__call__"]) for klass in type(node).__mro__ if "__call__" in vars(klass)),
+        (None, None),
     )
+    if owner is partial:
+        # Only the inherited ``partial.__call__`` runs ``func``; a subclass
+        # override runs its own code.
+        return None, node.func
+    if not isinstance(node, partial) and inspect.iscoroutinefunction(node):
+        return True, None
     if call is None:
         return None, None
     call_type: type[object] = type(cast(object, call))
@@ -115,12 +123,14 @@ def is_async_callable(fn: Any) -> bool:
     """Classify an orchestrator callable as async (``True``) or synchronous.
 
     The code that runs when the callable is invoked decides: coroutine
-    functions are async, and any other Python function (including a generator
-    function) is synchronous, even when ``functools.wraps`` copied an async
-    function's metadata onto it. Partials, bound methods, and callable
+    functions and ``inspect.markcoroutinefunction``-marked plain functions are
+    async, and any other Python function (including a generator function) is
+    synchronous, even when ``functools.wraps`` copied an async function's
+    metadata or marker onto it. Partials, bound methods, and callable
     instances are resolved through ``func``, ``__func__``, and the type's
-    ``__call__``. Only a callable whose own code cannot be inspected falls back
-    to the function named by its ``__wrapped__`` attribute.
+    ``__call__``; a partial subclass that overrides ``__call__`` is resolved
+    through that override. Only a callable whose own code cannot be inspected
+    falls back to the function named by its ``__wrapped__`` attribute.
     """
     # Only nodes on the active traversal path can form a cycle. Values keep
     # temporary bound methods alive so their IDs are not reused on the path.

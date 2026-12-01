@@ -209,6 +209,45 @@ def test_marked_synchronous_wrapper_is_async() -> None:
     assert json.loads(complete.result.value) == 4
 
 
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="inspect.markcoroutinefunction requires Python 3.12+")
+def test_generator_copying_coroutine_marker_is_synchronous() -> None:
+    def factory(ctx: task.OrchestrationContext, value: int) -> Any:
+        raise AssertionError("not called")
+
+    marked = inspect.markcoroutinefunction(factory)  # type: ignore[attr-defined]
+
+    # functools.wraps copies the marker, but the generator body still runs.
+    @wraps(marked)
+    def generator(ctx: task.OrchestrationContext, value: int) -> Generator[task.Task[Any], Any, int]:
+        return (yield ctx.call_activity("work", input=value, return_type=int))
+
+    assert not shared.is_async_callable(generator)
+    actions = _execute(generator, [], _start()).actions
+    assert [a.scheduleTask.name for a in actions] == ["work"]
+
+
+@pytest.mark.parametrize("call_kind", ["generator", "async"])
+def test_partial_subclass_call_override_decides_classification(call_kind: str) -> None:
+    async def async_target(ctx: task.OrchestrationContext, value: int) -> int:
+        raise AssertionError("not called")
+
+    def generator_target(ctx: task.OrchestrationContext, value: int) -> Generator[task.Task[Any], Any, int]:
+        raise AssertionError("not called")
+
+    class GeneratorCall(partial):  # type: ignore[type-arg]
+        def __call__(self, ctx: task.OrchestrationContext, value: int) -> Generator[task.Task[Any], Any, int]:
+            return (yield ctx.call_activity("work", input=value, return_type=int))
+
+    class AsyncCall(partial):  # type: ignore[type-arg]
+        async def __call__(self, ctx: task.OrchestrationContext, value: int) -> int:
+            return await ctx.call_activity("work", input=value, return_type=int)
+
+    fn: Any = GeneratorCall(async_target) if call_kind == "generator" else AsyncCall(generator_target)
+    assert shared.is_async_callable(fn) is (call_kind == "async")
+    actions = _execute(fn, [], _start()).actions
+    assert [a.scheduleTask.name for a in actions] == ["work"]
+
+
 def test_synchronous_adapter_returning_generator_replays_as_generator() -> None:
     async def agent_body(ctx: task.OrchestrationContext, value: int) -> int:
         return value
