@@ -98,9 +98,14 @@ orchestration, activity, or entity completion or abandonment cannot be confirmed
 Successful abandonment and `NOT_FOUND` (the worker no longer owns the delivery)
 leave the stream open. When recovery starts, queued deliveries from that stream
 no longer start user code. The worker gives running handlers up to 30 seconds
-to finish before it disconnects; it does not cancel them. After that deadline,
-a redelivered activity can overlap the original execution on another worker.
-Activities should be idempotent.
+to finish before it cancels that stream; it does not cancel the handlers.
+
+DTS releases the stream's unsettled deliveries asynchronously. Other streams on
+the same channel and task hub keep their deliveries. On redelivery, DTS issues a
+fresh completion token and rejects the old one with `NOT_FOUND`. This does not
+undo external side effects. An activity may have already performed them, or it
+may still be running when another worker starts the redelivery. Design activity
+side effects to be idempotent.
 
 Upgrade `durabletask` and `durabletask.azuremanaged` together to get this
 behavior by default. Upgrading only core retains the older provider's default.
