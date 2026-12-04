@@ -16,6 +16,9 @@ protobuf policies remain supported. See [ID reuse](docs/features.md#orchestratio
 
 FIXED
 
+- gRPC workers can opt into stream recovery for unconfirmed activity, entity,
+and orchestration outcomes on backends that release deliveries on disconnect.
+See [worker stream recovery](docs/supported-patterns.md#grpc-worker-stream-recovery).
 - Activity and sub-orchestration `retry_timeout` decisions now use replay-safe
 orchestration time, preventing retries from expiring solely because history is
 replayed later. Retry calculations also accept timezone-aware timestamps.

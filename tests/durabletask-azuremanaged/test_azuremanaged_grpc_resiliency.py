@@ -3,14 +3,19 @@
 
 from unittest.mock import AsyncMock, Mock, patch
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from typing import Any
 
+import grpc
 import pytest
+from google.protobuf import empty_pb2
 
 from durabletask import task
 from durabletask.client import OrchestrationIdReusePolicy, OrchestrationStatus
 from durabletask.internal import helpers
 from durabletask.internal import orchestrator_service_pb2 as pb
+from durabletask.internal import orchestrator_service_pb2_grpc as stubs
 from durabletask.azuremanaged.client import (
     AsyncDurableTaskSchedulerClient,
     DurableTaskSchedulerClient,
@@ -73,6 +78,97 @@ def test_dts_worker_passes_resiliency_options_to_base_worker():
             resiliency_options=resiliency,
         )
     assert mock_init.call_args.kwargs["resiliency_options"] is resiliency
+
+
+@pytest.mark.parametrize(("operation", "status", "expected_streams"), [
+    ("complete", grpc.StatusCode.UNAVAILABLE, 2),
+    ("abandon", grpc.StatusCode.UNAVAILABLE, 2),
+    ("abandon", grpc.StatusCode.OK, 1),
+    ("abandon", grpc.StatusCode.NOT_FOUND, 1),
+    ("complete", grpc.StatusCode.NOT_FOUND, 1),
+])
+def test_dts_recovers_activity_on_live_stream(monkeypatch, operation, status, expected_streams):
+    disconnected = Event()
+    retry_on_same_stream = Event()
+    completed = Event()
+    streams = []
+    completions = []
+    abandonments = []
+
+    def delivery(token):
+        return pb.WorkItem(completionToken=token, activityRequest=pb.ActivityRequest(
+            name="work", orchestrationInstance=pb.OrchestrationInstance(instanceId="instance")))
+
+    class Sidecar(stubs.TaskHubSidecarServiceServicer):
+        def Hello(self, request, context):
+            return empty_pb2.Empty()
+
+        def GetWorkItems(self, request, context):
+            first = not streams
+            streams.append(request)
+            closed = Event()
+            context.add_callback(closed.set)
+            if first:
+                context.add_callback(disconnected.set)
+                yield delivery("original")
+            else:
+                # Model DTS: a replacement stream cannot receive an unsettled
+                # delivery until the originating stream releases ownership.
+                if not disconnected.wait(3):
+                    context.abort(grpc.StatusCode.FAILED_PRECONDITION, "original stream still owns delivery")
+                yield delivery("redelivered")
+            while not closed.wait(0.01):
+                yield pb.WorkItem(healthPing=pb.HealthPing())
+                if first and retry_on_same_stream.is_set():
+                    retry_on_same_stream.clear()
+                    yield delivery("redelivered")
+
+        def CompleteActivityTask(self, request, context):
+            completions.append(request)
+            if request.completionToken == "original":
+                if status == grpc.StatusCode.NOT_FOUND:
+                    retry_on_same_stream.set()
+                context.abort(status, "first completion was not accepted")
+            completed.set()
+            return empty_pb2.Empty()
+
+        def AbandonTaskActivityWorkItem(self, request, context):
+            abandonments.append(request.completionToken)
+            if status in (grpc.StatusCode.OK, grpc.StatusCode.NOT_FOUND):
+                retry_on_same_stream.set()
+            if status != grpc.StatusCode.OK:
+                context.abort(status, "first abandonment failed")
+            return empty_pb2.Empty()
+
+    def work(ctx, _):
+        return "done"
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        server = grpc.server(pool)
+        stubs.add_TaskHubSidecarServiceServicer_to_server(Sidecar(), server)
+        port = server.add_insecure_port("localhost:0")
+        server.start()
+        try:
+            with DurableTaskSchedulerWorker(
+                host_address=f"localhost:{port}", taskhub="hub", token_credential=None, secure_channel=False,
+                payload_store=Mock() if operation == "abandon" else None,
+                resiliency_options=GrpcWorkerResiliencyOptions(
+                    silent_disconnect_timeout_seconds=0, reconnect_backoff_base_seconds=0.01),
+            ) as worker:
+                worker.add_activity(work)
+                if operation == "abandon":
+                    monkeypatch.setattr("durabletask.worker.payload_helpers.externalize_payloads",
+                                        Mock(side_effect=[OSError("upload unavailable"), None]))
+                worker.start()
+                assert completed.wait(5), "worker left an unsettled activity on a live stream"
+        finally:
+            server.stop(0).wait()
+
+    assert len(streams) == expected_streams
+    assert [r.completionToken for r in completions] == (
+        ["original", "redelivered"] if operation == "complete" else ["redelivered"])
+    assert completions[-1].result.value == '"done"'
+    assert abandonments == (["original"] if operation == "abandon" else [])
 
 
 def test_dts_worker_completes_unexpected_teardown_failure():

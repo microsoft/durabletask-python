@@ -82,13 +82,30 @@ The existing warning-only handling of direct `asyncio.CancelledError` during
 forced teardown is unchanged. Other cancellation or process-control exits
 propagate after the worker attempts to abandon the accepted dispatch.
 
-If a completion or abandonment RPC raises, its server-side outcome may be
-unknown. The worker logs the uncertainty and closes the dispatch's originating
-work-item stream so the scheduler can recover ownership. It does not retry an
-uncertain RPC or send a conflicting completion or abandonment. Other work owned
-by that stream can also be redelivered. This is not an exactly-once execution
-guarantee or a bounded recovery-time guarantee. Cancelling an asyncio await of a
-still-running executor thread does not abandon that thread's dispatch.
+Cancelling an asyncio await of a still-running executor thread does not abandon
+that thread's dispatch.
+
+## gRPC worker stream recovery
+
+The worker receives work on a stream but reports completion and abandonment
+through separate RPCs. Health pings on the stream do not mean those RPCs are
+working. If a response is lost, the worker cannot tell whether the backend
+accepted the operation. It does not send a conflicting outcome or retry the
+work locally.
+
+Azure Durable Task Scheduler workers reconnect the originating stream when an
+orchestration, activity, or entity completion or abandonment cannot be confirmed.
+Successful abandonment and `NOT_FOUND` (the worker no longer owns the delivery)
+leave the stream open. Before disconnecting, the worker stops dispatching from
+that stream and gives already-dispatched work up to 30 seconds to finish. It
+does not cancel running handlers. After that deadline, a redelivered activity
+can overlap the original execution; activities should be idempotent.
+
+For other gRPC backends, enable `GrpcWorkerResiliencyOptions.reconnect_on_unconfirmed_outcome`
+only if disconnecting releases outstanding deliveries and stale completion tokens
+are rejected. Without this option, those workers retain their existing behavior:
+an uncertain orchestration outcome resets its stream immediately, but activity
+and entity settlement failures do not trigger a reset.
 
 ## Fan-out/fan-in
 
