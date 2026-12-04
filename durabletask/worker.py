@@ -150,52 +150,76 @@ class _WorkItemStreamOutcome(Enum):
 class _WorkItemStreamRecovery:
     """Settlement and drain state for one GetWorkItems call, never its replacement."""
 
-    def __init__(self, inbox: queue.Queue[Any], settlement_confirmed: Event):
-        self._inbox = inbox
+    def __init__(self, inbox: queue.Queue[Any], reconnect_attempt: int):
+        self._inbox: queue.Queue[Any] | None = inbox
         self.requested = Event()
-        self.settlement_confirmed = settlement_confirmed
+        self.reconnect_attempt = reconnect_attempt
         self._condition = Condition()
-        self._pending = 0
+        self._running = 0
+        self._retired = False
         self._drain_deadline: float | None = None
 
-    def start_item(self) -> None:
+    def try_start(self) -> bool:
         with self._condition:
-            self._pending += 1
+            if self.requested.is_set():
+                return False
+            self._running += 1
+            return True
 
     def finish_item(self) -> None:
         with self._condition:
-            self._pending -= 1
-            if not self._pending:
-                self._condition.notify_all()
+            self._running -= 1
+            if self._running == 0 and self.requested.is_set():
+                self._condition.notify()
 
     def drain(self) -> bool:
         with self._condition:
             assert self._drain_deadline is not None
             remaining = max(0.0, self._drain_deadline - time.monotonic())
-            return self._condition.wait_for(lambda: self._pending == 0, remaining)
+            drained = self._condition.wait_for(lambda: self._running == 0, remaining)
+            self._retired = True
+            self.reconnect_attempt += 1
+            return drained
 
     def request(self) -> None:
         with self._condition:
-            if not self.requested.is_set():
+            if self._inbox is not None:
                 self._drain_deadline = time.monotonic() + _SETTLEMENT_DRAIN_SECONDS
                 self.requested.set()
                 self._inbox.put(_STREAM_CLOSED_SENTINEL)  # Wake a blocked dispatcher.
+                self._inbox = None
+
+    def settle(self, rpc: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        try:
+            result = rpc(*args, **kwargs)
+        except BaseException as error:
+            ownership_lost = (
+                isinstance(error, grpc.RpcError) and getattr(error, "code", lambda: None)() == grpc.StatusCode.NOT_FOUND
+            )
+            if not ownership_lost:
+                self.request()
+            raise
+        if self.reconnect_attempt:
+            with self._condition:
+                if not self._retired:
+                    self.reconnect_attempt = 0
+        return result
 
 
-def _settle_work_item(recovery: _WorkItemStreamRecovery | None, rpc: Callable[[Any], Any], request: Any) -> None:
-    if recovery is None:
-        rpc(request)
-        return
-    try:
-        rpc(request)
-    except BaseException as error:
-        ownership_lost = (
-            isinstance(error, grpc.RpcError) and getattr(error, "code", lambda: None)() == grpc.StatusCode.NOT_FOUND
-        )
-        if not ownership_lost:
-            recovery.request()
-        raise
-    recovery.settlement_confirmed.set()
+class _SettlementTrackingStub:
+    """Observe the six settlement RPCs on this stream without changing dispatch handler signatures."""
+
+    def __init__(self, stub: Any, owner: _WorkItemStreamRecovery):
+        self._stub = stub
+        self.CompleteOrchestratorTask = partial(owner.settle, stub.CompleteOrchestratorTask)
+        self.CompleteActivityTask = partial(owner.settle, stub.CompleteActivityTask)
+        self.CompleteEntityTask = partial(owner.settle, stub.CompleteEntityTask)
+        self.AbandonTaskOrchestratorWorkItem = partial(owner.settle, stub.AbandonTaskOrchestratorWorkItem)
+        self.AbandonTaskActivityWorkItem = partial(owner.settle, stub.AbandonTaskActivityWorkItem)
+        self.AbandonTaskEntityWorkItem = partial(owner.settle, stub.AbandonTaskEntityWorkItem)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stub, name)
 
 
 @dataclass
@@ -847,8 +871,6 @@ class TaskHubGrpcWorker:
         current_stub: Any | None = None
         current_reader_thread: Thread | None = None
         conn_retry_count = 0
-        settlement_retry_count = 0
-        settlement_confirmed = Event()
         recover_settlements = self._resiliency_options.reconnect_on_unconfirmed_outcome
         if recover_settlements is None:
             recover_settlements = self._default_reconnect_on_unconfirmed_outcome
@@ -889,18 +911,33 @@ class TaskHubGrpcWorker:
         def wrap_with_release(
                 handler: Callable[..., Any],
                 release: Callable[[], None],
+                owner: _WorkItemStreamRecovery | None,
                 hand_off_on_error: bool = False,
         ) -> Callable[..., Any]:
+            if owner is None:
+                def untracked(*args: Any, **kwargs: Any) -> Any:
+                    try:
+                        return handler(*args, **kwargs)
+                    finally:
+                        release()
+                return untracked
+
             def wrapped(*args: Any, **kwargs: Any) -> Any:
+                # Check on the executor thread, not at queue submission: a
+                # saturated pool can start this callback after its stream drains.
+                if not owner.try_start():
+                    release()
+                    return
                 release_on_exit = True
                 try:
                     return handler(*args, **kwargs)
                 except Exception:
-                    # The manager will run the abandonment handler next. Keep
-                    # the delivery counted until that RPC also finishes.
+                    # Keep the channel available for the manager's abandonment
+                    # handler. It too must pass admission before using the token.
                     release_on_exit = not hand_off_on_error
                     raise
                 finally:
+                    owner.finish_item()
                     if release_on_exit:
                         release()
 
@@ -915,22 +952,11 @@ class TaskHubGrpcWorker:
                 completion_token: Any,
                 channel: grpc.Channel,
         ) -> None:
-            release_channel = in_flight_channel_tracker.acquire(channel)
-            owner = recovery
-            if owner is not None:
-                owner.start_item()
-                handler = partial(handler, _recovery=owner)
-                cancellation_handler = partial(cancellation_handler, _recovery=owner)
-
-            def release() -> None:
-                release_channel()
-                if owner is not None:
-                    owner.finish_item()
-
+            release = in_flight_channel_tracker.acquire(channel)
             try:
                 submit_func(
-                    wrap_with_release(handler, release, hand_off_on_error=owner is not None),
-                    wrap_with_release(cancellation_handler, release),
+                    wrap_with_release(handler, release, recovery, hand_off_on_error=True),
+                    wrap_with_release(cancellation_handler, release, recovery),
                     request,
                     stub,
                     completion_token,
@@ -1031,7 +1057,14 @@ class TaskHubGrpcWorker:
 
                 # Use a thread to read from the blocking gRPC stream and forward to asyncio
                 work_item_queue: queue.Queue[Any] = queue.Queue()
-                recovery = _WorkItemStreamRecovery(work_item_queue, settlement_confirmed) if recover_settlements else None
+                execute_orchestrator = self._execute_orchestrator
+                cancel_orchestrator = self._cancel_orchestrator
+                if recover_settlements:
+                    recovery = _WorkItemStreamRecovery(work_item_queue, recovery.reconnect_attempt if recovery else 0)
+                    stub = _SettlementTrackingStub(stub, recovery)
+                else:
+                    execute_orchestrator = partial(execute_orchestrator, _on_outcome_uncertain=response_stream.cancel)
+                    cancel_orchestrator = partial(cancel_orchestrator, _on_outcome_uncertain=response_stream.cancel)
                 saw_message = False
 
                 def stream_reader(response_stream: Any, inbox: queue.Queue[Any],
@@ -1093,14 +1126,8 @@ class TaskHubGrpcWorker:
                         if work_item.HasField("orchestratorRequest"):
                             submit_work_item(
                                 self._async_worker_manager.submit_orchestration,
-                                partial(
-                                    self._execute_orchestrator,
-                                    _on_outcome_uncertain=response_stream.cancel if recovery is None else None,
-                                ),
-                                partial(
-                                    self._cancel_orchestrator,
-                                    _on_outcome_uncertain=response_stream.cancel if recovery is None else None,
-                                ),
+                                execute_orchestrator,
+                                cancel_orchestrator,
                                 work_item.orchestratorRequest,
                                 stub,
                                 work_item.completionToken,
@@ -1149,11 +1176,7 @@ class TaskHubGrpcWorker:
                     if not await asyncio.to_thread(recovery.drain):
                         self._logger.warning("Work-item stream drain timed out; running work may be redelivered")
                     invalidate_connection()
-                    if settlement_confirmed.is_set():
-                        settlement_confirmed.clear()
-                        settlement_retry_count = 0
-                    settlement_retry_count += 1
-                    delay = get_reconnect_delay_seconds(settlement_retry_count)
+                    delay = get_reconnect_delay_seconds(recovery.reconnect_attempt)
                     if await asyncio.to_thread(self._shutdown.wait, delay):
                         break
                     continue
@@ -1258,7 +1281,6 @@ class TaskHubGrpcWorker:
             completionToken: Any,
             *,
             _on_outcome_uncertain: Callable[[], Any] | None = None,
-            _recovery: _WorkItemStreamRecovery | None = None,
     ) -> None:
         outcome_attempted = False
         try:
@@ -1266,11 +1288,11 @@ class TaskHubGrpcWorker:
                 res = self._get_orchestrator_response(req, completionToken)
             except pe.AbandonOrchestrationError:
                 outcome_attempted = True
-                self._cancel_orchestrator(req, stub, completionToken, _recovery=_recovery)
+                self._cancel_orchestrator(req, stub, completionToken)
                 return
 
             outcome_attempted = True
-            _settle_work_item(_recovery, stub.CompleteOrchestratorTask, res)
+            stub.CompleteOrchestratorTask(res)
         except BaseException as error:
             recovery_error: BaseException | None = None
             outcome_uncertain = outcome_attempted
@@ -1280,7 +1302,7 @@ class TaskHubGrpcWorker:
             )
             if not outcome_attempted:
                 try:
-                    self._cancel_orchestrator(req, stub, completionToken, _recovery=_recovery)
+                    self._cancel_orchestrator(req, stub, completionToken)
                 except BaseException as abandonment_error:
                     recovery_error = abandonment_error
                     outcome_uncertain = True
@@ -1456,11 +1478,9 @@ class TaskHubGrpcWorker:
             completionToken: Any,
             *,
             _on_outcome_uncertain: Callable[[], Any] | None = None,
-            _recovery: _WorkItemStreamRecovery | None = None,
     ) -> None:
         try:
-            _settle_work_item(
-                _recovery, stub.AbandonTaskOrchestratorWorkItem,
+            stub.AbandonTaskOrchestratorWorkItem(
                 pb.AbandonOrchestrationTaskRequest(
                     completionToken=completionToken
                 )
@@ -1490,8 +1510,6 @@ class TaskHubGrpcWorker:
             req: pb.ActivityRequest,
             stub: Any,
             completionToken: Any,
-            *,
-            _recovery: _WorkItemStreamRecovery | None = None,
     ) -> None:
         instance_id = req.orchestrationInstance.instanceId
         self._on_activity_execution_started(req)
@@ -1559,9 +1577,9 @@ class TaskHubGrpcWorker:
                         ),
                     )
                 completion_attempted = True
-                _settle_work_item(_recovery, stub.CompleteActivityTask, res)
+                stub.CompleteActivityTask(res)
             except Exception as ex:
-                if _recovery is not None and not completion_attempted:
+                if not completion_attempted and isinstance(stub, _SettlementTrackingStub):
                     raise  # No RPC attempted: the manager can safely abandon.
                 self._logger.exception(
                     f"Failed to deliver activity response for '{req.name}#{req.taskId}' of orchestration ID '{instance_id}' to sidecar: {ex}"
@@ -1574,11 +1592,8 @@ class TaskHubGrpcWorker:
             req: pb.ActivityRequest,
             stub: Any,
             completionToken: Any,
-            *,
-            _recovery: _WorkItemStreamRecovery | None = None,
     ) -> None:
-        _settle_work_item(
-            _recovery, stub.AbandonTaskActivityWorkItem,
+        stub.AbandonTaskActivityWorkItem(
             pb.AbandonActivityTaskRequest(
                 completionToken=completionToken
             )
@@ -1590,8 +1605,6 @@ class TaskHubGrpcWorker:
             req: pb.EntityBatchRequest | pb.EntityRequest,
             stub: Any,
             completionToken: Any,
-            *,
-            _recovery: _WorkItemStreamRecovery | None = None,
     ) -> pb.EntityBatchResult:
         operation_infos: list[pb.OperationInfo] = []
         if isinstance(req, pb.EntityRequest):
@@ -1713,9 +1726,9 @@ class TaskHubGrpcWorker:
                     operationInfos=operation_infos,
                 )
             completion_attempted = True
-            _settle_work_item(_recovery, stub.CompleteEntityTask, batch_result)
+            stub.CompleteEntityTask(batch_result)
         except Exception as ex:
-            if _recovery is not None and not completion_attempted:
+            if not completion_attempted and isinstance(stub, _SettlementTrackingStub):
                 raise
             self._logger.exception(
                 f"Failed to deliver entity response for '{entity_instance_id}' of orchestration ID '{instance_id}' to sidecar: {ex}")
@@ -1729,11 +1742,8 @@ class TaskHubGrpcWorker:
             req: pb.EntityBatchRequest | pb.EntityRequest,
             stub: Any,
             completionToken: Any,
-            *,
-            _recovery: _WorkItemStreamRecovery | None = None,
     ) -> None:
-        _settle_work_item(
-            _recovery, stub.AbandonTaskEntityWorkItem,
+        stub.AbandonTaskEntityWorkItem(
             pb.AbandonEntityTaskRequest(
                 completionToken=completionToken
             )

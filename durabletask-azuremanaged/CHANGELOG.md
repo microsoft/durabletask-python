@@ -16,10 +16,11 @@ Core release and dependency minimum updates are coordinated in the dedicated rel
 
 FIXED
 
-- With the corresponding core SDK release, Scheduler workers automatically
+- After upgrading both core and the Scheduler provider, workers automatically
 reconnect when a completion or abandonment cannot be confirmed, so work is not
-left assigned to an otherwise healthy stream. Long-running activities can overlap
-redelivery after the drain timeout. See [worker stream recovery](../docs/supported-patterns.md#grpc-worker-stream-recovery).
+left assigned to an otherwise healthy stream. Older workers keep their previous
+behavior during rollout. Running activities can overlap redelivery after the
+drain timeout. See [worker stream recovery](../docs/supported-patterns.md#grpc-worker-stream-recovery).
 - With the corresponding core SDK update, activity and sub-orchestration
 `retry_timeout` decisions use replay-safe orchestration time rather than
 wall-clock time. See the [core upgrade guidance](../CHANGELOG.md#unreleased)

@@ -96,14 +96,24 @@ work locally.
 Azure Durable Task Scheduler workers reconnect the originating stream when an
 orchestration, activity, or entity completion or abandonment cannot be confirmed.
 Successful abandonment and `NOT_FOUND` (the worker no longer owns the delivery)
-leave the stream open. Before disconnecting, the worker stops dispatching from
-that stream and gives already-dispatched work up to 30 seconds to finish. It
-does not cancel running handlers. After that deadline, a redelivered activity
-can overlap the original execution; activities should be idempotent.
+leave the stream open. When recovery starts, queued deliveries from that stream
+no longer start user code. The worker gives running handlers up to 30 seconds
+to finish before it disconnects; it does not cancel them. After that deadline,
+a redelivered activity can overlap the original execution on another worker.
+Activities should be idempotent.
+
+Upgrade `durabletask` and `durabletask.azuremanaged` together to get this
+behavior by default. Upgrading only core retains the older provider's default.
+Old and new workers can share a task hub during rollout: this change does not
+alter the wire protocol, payload format, or orchestration history. There is no
+need to drain instances for replay compatibility. Only an upgraded worker can
+recover its own stream; if an older worker is holding a stuck delivery, stop
+or restart that worker to release it.
 
 For other gRPC backends, enable `GrpcWorkerResiliencyOptions.reconnect_on_unconfirmed_outcome`
 only if disconnecting releases outstanding deliveries and stale completion tokens
-are rejected. Without this option, those workers retain their existing behavior:
+are rejected. Setting this option to `False` also restores the previous behavior
+on Scheduler workers. Without this recovery mode, workers retain their existing behavior:
 an uncertain orchestration outcome resets its stream immediately, but activity
 and entity settlement failures do not trigger a reset.
 

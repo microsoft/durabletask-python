@@ -919,20 +919,40 @@ def test_settlement_reconnect_backoff_resets_on_settlement_not_health_ping(monke
     worker = TaskHubGrpcWorker(channel=MagicMock(), resiliency_options=GrpcWorkerResiliencyOptions(
         reconnect_on_unconfirmed_outcome=True))
     confirmed = Event()
+    late_started = Event()
+    release_late = Event()
+    late_finished = Event()
     attempts = []
     stub = MagicMock()
     ping = pb.WorkItem(healthPing=pb.HealthPing())
     failing = _make_activity_work_item()
+
+    def second_stream():
+        # A success arriving from the retired first stream must not clear
+        # the replacement's backoff, even if its RPC really was accepted.
+        release_late.set()
+        assert late_finished.wait(5)
+        yield ping
+        yield failing
+
     streams = [
-        PingingStream([ping, failing]),
-        PingingStream([ping, failing]),
-        PingingStream([ping, _make_activity_work_item(completion_token="healthy"), failing]),
+        PingingStream([ping, _make_activity_work_item(99, "late"), failing]),
+        PingingStream(second_stream()),
+        PingingStream([ping, _make_activity_work_item(completion_token="healthy"),
+                       _make_activity_work_item(completion_token="after-success")]),
     ]
 
     def complete(response):
+        if response.completionToken == "late":
+            late_started.set()
+            assert release_late.wait(5)
+            return
         if response.completionToken == "healthy":
             confirmed.set()
             return
+        assert late_started.wait(5)
+        if response.completionToken == "after-success":
+            assert confirmed.wait(5)
         raise FakeRpcError(grpc.StatusCode.UNAVAILABLE, "unconfirmed completion")
 
     def get_stream(_):
@@ -948,6 +968,9 @@ def test_settlement_reconnect_backoff_resets_on_settlement_not_health_ping(monke
     stub.CompleteActivityTask.side_effect = complete
     monkeypatch.setattr("durabletask.worker.stubs.TaskHubSidecarServiceStub", lambda _: stub)
     monkeypatch.setattr("durabletask.worker.get_full_jitter_delay_seconds", backoff)
+    monkeypatch.setattr("durabletask.worker._SETTLEMENT_DRAIN_SECONDS", 0.05)
+    monkeypatch.setattr(worker, "_on_activity_execution_completed",
+                        lambda req: late_finished.set() if req.taskId == 99 else None)
 
     with worker:
         worker.start()
@@ -955,6 +978,70 @@ def test_settlement_reconnect_backoff_resets_on_settlement_not_health_ping(monke
 
     assert confirmed.is_set()
     assert attempts == [1, 2, 1]
+
+
+def test_saturated_executor_does_not_start_queued_delivery_on_retired_stream(monkeypatch):
+    channel = MagicMock()
+    worker = TaskHubGrpcWorker(
+        concurrency_options=ConcurrencyOptions(maximum_thread_pool_workers=1),
+        resiliency_options=GrpcWorkerResiliencyOptions(reconnect_on_unconfirmed_outcome=True))
+    queued = Event()
+    reconnected = Event()
+    completed = Event()
+    executions = []
+
+    def test_activity(ctx, _):
+        executions.append(ctx.task_id)
+        return "done"
+
+    worker.add_activity(test_activity)
+    manager = worker._async_worker_manager
+    submit = manager.submit_activity
+
+    def submit_activity(handler, cancel, req, stub, token):
+        submit(handler, cancel, req, stub, token)
+        if token == "queued":
+            queued.set()
+
+    def hold_executor(req):
+        if req.taskId == 1:
+            assert reconnected.wait(5)
+
+    first = PingingStream([
+        _make_activity_work_item(1, "failed"), _make_activity_work_item(2, "queued")])
+    replacement = PingingStream([_make_activity_work_item(2, "fresh")])
+    stub = MagicMock()
+
+    def get_stream(_):
+        if first.closed.is_set():
+            reconnected.set()
+            return replacement
+        return first
+
+    def complete(response):
+        if response.completionToken == "failed":
+            assert queued.wait(5)
+            raise FakeRpcError(grpc.StatusCode.UNAVAILABLE, "completion unconfirmed")
+        if response.completionToken == "fresh":
+            completed.set()
+
+    stub.GetWorkItems.side_effect = get_stream
+    stub.CompleteActivityTask.side_effect = complete
+    monkeypatch.setattr(manager, "submit_activity", submit_activity)
+    monkeypatch.setattr(worker, "_on_activity_execution_completed", hold_executor)
+    monkeypatch.setattr("durabletask.worker.shared.get_grpc_channel", lambda *a, **kw: channel)
+    monkeypatch.setattr("durabletask.worker.stubs.TaskHubSidecarServiceStub", lambda _: stub)
+    monkeypatch.setattr("durabletask.worker._SETTLEMENT_DRAIN_SECONDS", 0.05)
+    monkeypatch.setattr("durabletask.worker.get_full_jitter_delay_seconds", lambda *a, **kw: 0)
+
+    with worker:
+        worker.start()
+        assert completed.wait(5)
+
+    assert executions == [1, 2]
+    assert [c.args[0].completionToken for c in stub.CompleteActivityTask.call_args_list] == ["failed", "fresh"]
+    stub.AbandonTaskActivityWorkItem.assert_not_called()
+    channel.close.assert_called_once()
 
 
 def test_generic_worker_keeps_stream_after_unconfirmed_activity_completion(monkeypatch):
