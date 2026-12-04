@@ -82,13 +82,45 @@ The existing warning-only handling of direct `asyncio.CancelledError` during
 forced teardown is unchanged. Other cancellation or process-control exits
 propagate after the worker attempts to abandon the accepted dispatch.
 
-If a completion or abandonment RPC raises, its server-side outcome may be
-unknown. The worker logs the uncertainty and closes the dispatch's originating
-work-item stream so the scheduler can recover ownership. It does not retry an
-uncertain RPC or send a conflicting completion or abandonment. Other work owned
-by that stream can also be redelivered. This is not an exactly-once execution
-guarantee or a bounded recovery-time guarantee. Cancelling an asyncio await of a
-still-running executor thread does not abandon that thread's dispatch.
+Cancelling an asyncio await of a still-running executor thread does not abandon
+that thread's dispatch.
+
+## gRPC worker stream recovery
+
+The worker receives work on a stream but reports completion and abandonment
+through separate RPCs. Health pings on the stream do not mean those RPCs are
+working. If a response is lost, the worker cannot tell whether the backend
+accepted the operation. It does not send a conflicting outcome or retry the
+work locally.
+
+Azure Durable Task Scheduler workers reconnect the originating stream when an
+orchestration, activity, or entity completion or abandonment cannot be confirmed.
+Successful abandonment and `NOT_FOUND` (the worker no longer owns the delivery)
+leave the stream open. When recovery starts, queued deliveries from that stream
+no longer start user code. The worker gives running handlers up to 30 seconds
+to finish before it cancels that stream; it does not cancel the handlers.
+
+DTS releases the stream's unsettled deliveries asynchronously. Other streams on
+the same channel and task hub keep their deliveries. On redelivery, DTS issues a
+fresh completion token and rejects the old one with `NOT_FOUND`. This does not
+undo external side effects. An activity may have already performed them, or it
+may still be running when another worker starts the redelivery. Design activity
+side effects to be idempotent.
+
+Upgrade `durabletask` and `durabletask.azuremanaged` together to get this
+behavior by default. Upgrading only core retains the older provider's default.
+Old and new workers can share a task hub during rollout: this change does not
+alter the wire protocol, payload format, or orchestration history. There is no
+need to drain instances for replay compatibility. Only an upgraded worker can
+recover its own stream; if an older worker is holding a stuck delivery, stop
+or restart that worker to release it.
+
+For other gRPC backends, enable `GrpcWorkerResiliencyOptions.reconnect_on_unconfirmed_outcome`
+only if disconnecting releases outstanding deliveries and stale completion tokens
+are rejected. Setting this option to `False` also restores the previous behavior
+on Scheduler workers. Without this recovery mode, workers retain their existing behavior:
+an uncertain orchestration outcome resets its stream immediately, but activity
+and entity settlement failures do not trigger a reset.
 
 ## Fan-out/fan-in
 

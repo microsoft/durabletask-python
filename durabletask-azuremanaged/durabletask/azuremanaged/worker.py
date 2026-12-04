@@ -89,6 +89,8 @@ class DurableTaskSchedulerWorker(TaskHubGrpcWorker):
         DTS interceptor.
     """
 
+    _default_reconnect_on_unconfirmed_outcome = True
+
     def __init__(self, *,
                  host_address: str,
                  taskhub: str,
