@@ -1606,8 +1606,11 @@ def test_async_generator_sweep_inspects_each_generator_once(
     assert lookups < 2 * (initial + chained + running)
 
 
-def test_forced_close_cannot_start_async_generators(caplog: pytest.LogCaptureFixture) -> None:
+@pytest.mark.parametrize("retry", [False, True])
+def test_forced_close_cannot_start_async_generators(retry: bool, caplog: pytest.LogCaptureFixture) -> None:
     opened: list[int] = []
+    retried: list[str] = []
+    generators: list[AsyncIterator[int]] = []
 
     async def orchestrator(ctx: task.OrchestrationContext, _: Any) -> None:
         async def resource() -> AsyncIterator[int]:
@@ -1626,7 +1629,20 @@ def test_forced_close_cannot_start_async_generators(caplog: pytest.LogCaptureFix
                             continue
                 finally:
                     # Runs only on forced close, after the last generator sweep.
-                    await anext(resource())
+                    generator = resource()
+                    generators.append(generator)
+                    if retry:
+                        try:
+                            await anext(generator)
+                        except RuntimeError:
+                            pass
+                        # CPython runs the first-iteration hook only once.
+                        try:
+                            await anext(generator)
+                        except StopAsyncIteration:
+                            retried.append("exhausted")
+                    else:
+                        await anext(generator)
 
         asyncio.create_task(stubborn())
         await ctx.call_activity("wait")
@@ -1634,7 +1650,10 @@ def test_forced_close_cannot_start_async_generators(caplog: pytest.LogCaptureFix
     actions = _execute(orchestrator, [], _start()).actions
     assert [action.scheduleTask.name for action in actions] == ["wait"]
     assert opened == []
-    assert "Async generators cannot start while dispatch cleanup force-closes" in caplog.text
+    assert generators[0].ag_frame is None  # type: ignore[attr-defined]
+    assert retried == (["exhausted"] if retry else [])
+    if not retry:
+        assert "Async generators cannot start while dispatch cleanup force-closes" in caplog.text
 
 
 def test_forced_close_runs_finalizer_on_durable_loop_under_host_loop() -> None:

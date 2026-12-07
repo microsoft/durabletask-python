@@ -471,7 +471,15 @@ class DurableEventLoop(asyncio.AbstractEventLoop):
 
     def _asyncgen_firstiter(self, generator: Any) -> None:
         if self._forcing:
-            # Refuse before the generator opens a resource that nothing could close.
+            # CPython runs this hook only once per generator, so close it before
+            # refusing: a retried anext() then stops without running its body.
+            closer = generator.aclose()
+            try:
+                closer.send(None)
+            except StopIteration:
+                pass
+            finally:
+                closer.close()
             raise RuntimeError(
                 "Async generators cannot start while dispatch cleanup force-closes "
                 "tasks that ignored cancellation.")
