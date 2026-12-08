@@ -128,12 +128,14 @@ The worker classifies each orchestrator once, when it is registered:
 
 1. A callable is async when the code that runs on call is a coroutine
 function: an `async def` function, a bound method or `functools.partial` of
-one, or an instance whose class defines `__call__` with `async def`. A function
-marked with `inspect.markcoroutinefunction()` (Python 3.12+) is also async.
+one, or an instance whose class defines `__call__` with `async def`. A
+`functools.partial` subclass that overrides `__call__` is classified by that
+override. A non-generator function marked with
+`inspect.markcoroutinefunction()` (Python 3.12+) is also async.
 2. A callable is synchronous when that code is any other Python function,
 including a generator function, even if `functools.wraps` copied an async
-function's metadata onto it. A synchronous adapter that returns a generator
-therefore keeps generator dispatch.
+function's metadata or coroutine marker onto it. A synchronous adapter that
+returns a generator therefore keeps generator dispatch.
 3. Only when that code cannot be inspected (for example, a C-implemented
 wrapper) is the callable classified by its `__wrapped__` target. Any other
 callable is synchronous.
