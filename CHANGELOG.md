@@ -44,6 +44,9 @@ FIXED
 
 - On SDK-created gRPC channels, workers now return cookies from the work stream
 when completing or abandoning its work, so load balancers can preserve affinity.
+Forwarding is skipped when a custom interceptor, authority override, or
+caller-provided channel prevents the SDK from confirming the destination, and
+oversized cookie headers are not sent.
 - gRPC workers can opt into stream recovery for unconfirmed activity, entity,
 and orchestration outcomes on backends that release deliveries on disconnect.
 See [worker stream recovery](docs/supported-patterns.md#grpc-worker-stream-recovery).
