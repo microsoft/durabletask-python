@@ -706,12 +706,15 @@ class TaskHubGrpcWorker:
         # Determine the interceptors to use
         if interceptors is not None:
             self._interceptors = list(interceptors)
+            self._has_custom_interceptors = bool(self._interceptors)
             if metadata:
                 self._interceptors.append(DefaultClientInterceptorImpl(metadata))
         elif metadata:
             self._interceptors = [DefaultClientInterceptorImpl(metadata)]
+            self._has_custom_interceptors = False
         else:
             self._interceptors = None
+            self._has_custom_interceptors = False
 
         self._async_worker_manager = _AsyncWorkerManager(self._concurrency_options, self._logger)
         self._maximum_timer_interval = maximum_timer_interval
@@ -914,8 +917,10 @@ class TaskHubGrpcWorker:
         )
         in_flight_channel_tracker = _InFlightChannelTracker()
         # A caller-owned channel does not expose its authority or transport security.
-        service_url = (worker_service_url(self._host_address, self._secure_channel, self._channel_options)
-                       if self._owns_channel else None)
+        service_url = (
+            worker_service_url(self._host_address, self._secure_channel, self._channel_options)
+            if self._owns_channel and not self._has_custom_interceptors else None
+        )
 
         def get_reconnect_delay_seconds(attempt: int) -> float:
             return get_full_jitter_delay_seconds(

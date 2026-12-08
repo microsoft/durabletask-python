@@ -12,6 +12,9 @@ from urllib.response import addinfourl
 from durabletask.grpc_options import GrpcChannelOptions
 from durabletask.internal.shared import grpc_target
 
+_MAX_COOKIE_COUNT = 8
+_MAX_COOKIE_HEADER_BYTES = 4096
+
 
 def worker_service_url(target: str, secure: bool, options: GrpcChannelOptions | None = None) -> str | None:
     """Return the HTTP origin and service path for a known gRPC authority."""
@@ -57,4 +60,11 @@ class StreamCookies:
     def header_for(self, method: str) -> str | None:
         request = Request(self._service_url + method)
         self._jar.add_cookie_header(request)
-        return request.get_header('Cookie')
+        header = request.get_header('Cookie')
+        if header is None:
+            return None
+        if len(header.split('; ')) > _MAX_COOKIE_COUNT:
+            return None
+        if len(header.encode('ascii')) > _MAX_COOKIE_HEADER_BYTES:
+            return None
+        return header

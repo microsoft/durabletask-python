@@ -11,7 +11,7 @@ import grpc
 import pytest
 from google.protobuf import empty_pb2
 
-from durabletask.grpc_options import GrpcChannelOptions, GrpcWorkerResiliencyOptions
+from durabletask.grpc_options import GrpcChannelOptions, GrpcRetryPolicyOptions, GrpcWorkerResiliencyOptions
 from durabletask.internal import orchestrator_service_pb2 as pb
 from durabletask.internal import orchestrator_service_pb2_grpc as rpc
 from durabletask.internal.worker_cookies import StreamCookies, worker_service_url
@@ -152,13 +152,51 @@ def test_secure_stream_cookies_respect_the_channel_target():
     assert worker_service_url('unix:///tmp/worker.sock', True) is None
     options = GrpcChannelOptions(raw_options=[('grpc.default_authority', 'other.example')])
     assert worker_service_url('worker.example', True, options) is None
+    options = GrpcChannelOptions(raw_options=[('grpc.ssl_target_name_override', 'other.example')])
+    assert worker_service_url('worker.example', True, options) is None
+
+
+def test_stream_cookies_enforce_header_limits():
+    url = 'http://worker.example/TaskHubSidecarService/'
+    eight_cookies = StreamCookies.from_metadata(url, [
+        ('set-cookie', f'cookie{index}=value; Path=/') for index in range(8)
+    ])
+    assert eight_cookies is not None
+    eight_header = eight_cookies.header_for('CompleteActivityTask')
+    assert eight_header is not None and len(eight_header.split('; ')) == 8
+
+    nine_cookies = StreamCookies.from_metadata(url, [
+        ('set-cookie', f'cookie{index}=value; Path=/') for index in range(9)
+    ])
+    assert nine_cookies is not None
+    assert nine_cookies.header_for('CompleteActivityTask') is None
+
+    max_size_cookie = StreamCookies.from_metadata(url, [
+        ('set-cookie', f'route={"x" * 4090}; Path=/')
+    ])
+    assert max_size_cookie is not None
+    max_size_header = max_size_cookie.header_for('CompleteActivityTask')
+    assert max_size_header is not None and len(max_size_header.encode('ascii')) == 4096
+
+    oversized_cookie = StreamCookies.from_metadata(url, [
+        ('set-cookie', f'route={"x" * 4091}; Path=/')
+    ])
+    assert oversized_cookie is not None
+    assert oversized_cookie.header_for('CompleteActivityTask') is None
 
 
 @pytest.mark.parametrize("recover", [True, False])
-def test_settlements_return_their_own_stream_cookies_after_reconnect(monkeypatch, recover):
+@pytest.mark.parametrize("custom_interceptor", [True, False])
+def test_settlements_return_their_own_stream_cookies_after_reconnect(monkeypatch, recover, custom_interceptor):
     observations = {}
+    completion_attempts = {}
+    abandon_attempts = {}
     streams = []
     fresh_settled, both_settled, stop = Event(), Event(), Event()
+
+    class NoOpUnaryInterceptor(grpc.UnaryUnaryClientInterceptor):
+        def intercept_unary_unary(self, continuation, client_call_details, request):
+            return continuation(client_call_details, request)
 
     class Sidecar(rpc.TaskHubSidecarServiceServicer):
         def Hello(self, request, context):
@@ -169,12 +207,13 @@ def test_settlements_return_their_own_stream_cookies_after_reconnect(monkeypatch
             assert 'cookie' not in dict(context.invocation_metadata())
             token = 'old' if not streams else 'new'
             streams.append(token)
-            context.send_initial_metadata((
-                ('set-cookie', f'route={token}; Path=/; HttpOnly'),
-                ('set-cookie', 'unrelated=other; Path=/elsewhere'),
-                ('set-cookie', 'private=value; Secure'),
-                ('set-cookie', 'expired=value; Max-Age=0'),
-            ))
+            if token == 'old':
+                context.send_initial_metadata((
+                    ('set-cookie', 'route=old; Path=/; HttpOnly'),
+                    ('set-cookie', 'unrelated=other; Path=/elsewhere'),
+                    ('set-cookie', 'private=value; Secure'),
+                    ('set-cookie', 'expired=value; Max-Age=0'),
+                ))
             yield _make_activity_work_item(completion_token=token)
             if token == 'new':
                 stop.wait(5)
@@ -185,10 +224,18 @@ def test_settlements_return_their_own_stream_cookies_after_reconnect(monkeypatch
             (fresh_settled if token == 'new' else both_settled).set()
 
         def CompleteActivityTask(self, request, context):
+            metadata = dict(context.invocation_metadata())
+            completion_attempts.setdefault(request.completionToken, []).append(metadata.get('cookie'))
+            if request.completionToken == 'new' and len(completion_attempts['new']) == 1:
+                context.abort(grpc.StatusCode.UNAVAILABLE, 'retry completion')
             self.record(request.completionToken, context)
             return pb.CompleteTaskResponse()
 
         def AbandonTaskActivityWorkItem(self, request, context):
+            metadata = dict(context.invocation_metadata())
+            abandon_attempts.setdefault(request.completionToken, []).append(metadata.get('cookie'))
+            if request.completionToken == 'old' and len(abandon_attempts['old']) == 1:
+                context.abort(grpc.StatusCode.UNAVAILABLE, 'retry abandon')
             self.record(request.completionToken, context)
             return pb.AbandonActivityTaskResponse()
 
@@ -198,7 +245,11 @@ def test_settlements_return_their_own_stream_cookies_after_reconnect(monkeypatch
         port = server.add_insecure_port('127.0.0.1:0')
         server.start()
         worker = TaskHubGrpcWorker(host_address=f'127.0.0.1:{port}', metadata=[('x-worker', 'sample')],
-                                   resiliency_options=GrpcWorkerResiliencyOptions(reconnect_on_unconfirmed_outcome=recover))
+                                   resiliency_options=GrpcWorkerResiliencyOptions(reconnect_on_unconfirmed_outcome=recover),
+                                   channel_options=GrpcChannelOptions(retry_policy=GrpcRetryPolicyOptions(
+                                       max_attempts=2, initial_backoff_seconds=0.01, max_backoff_seconds=0.01,
+                                       retryable_status_codes=['UNAVAILABLE'])),
+                                   interceptors=[NoOpUnaryInterceptor()] if custom_interceptor else None)
 
         def settle(req, stub, token):
             if token == 'old':
@@ -211,7 +262,15 @@ def test_settlements_return_their_own_stream_cookies_after_reconnect(monkeypatch
         try:
             worker.start()
             assert both_settled.wait(8)
-            assert observations == {'new': ('route=new', 'sample'), 'old': ('route=old', 'sample')}
+            old_cookie = None if custom_interceptor else 'route=old'
+            assert observations == {
+                'new': (None, 'sample'),
+                'old': (old_cookie, 'sample'),
+            }
+            assert completion_attempts == {
+                'new': [None, None],
+            }
+            assert abandon_attempts == {'old': [old_cookie, old_cookie]}
         finally:
             worker.stop()
             stop.set()
