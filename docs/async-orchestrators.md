@@ -106,6 +106,28 @@ allocate action IDs, serialize input, or consume buffered events. Cancelling its
 its first step starts no durable operation. Operation inputs are not copied:
 mutations made before the coroutine's first step are observed, and relative
 timer delays start from that execution point. Keep or copy inputs accordingly.
+Dropping an operation without awaiting it or wrapping it in a task schedules
+nothing. Dispatch teardown closes every operation that has not started yet,
+so Python does not report it as never awaited. Creating an operation while
+that sweep runs, such as from a finalizer of a released argument, raises
+`RuntimeError`.
+
+An operation can be created before other awaits and awaited later; it is
+scheduled at its first await, not where it was created. To start an
+operation concurrently, wrap it with `asyncio.create_task(...)`. The task is
+queued rather than run inline: its durable operation is scheduled the next
+time the orchestrator yields to the loop. In this example the timer is
+scheduled first and the report activity second:
+
+```python
+pending = asyncio.create_task(ctx.call_activity("report", return_type=str))
+await ctx.create_timer(timedelta(minutes=5))
+summary = await pending
+```
+
+When the activity must be scheduled before the next statement, use
+`ctx.as_task_context().call_activity(...)`, which schedules immediately and
+returns a durable handle you can await later.
 
 Cold coroutines are single-use, like ordinary Python coroutines. For an
 explicitly started operation with multiple independent waiters, retain its
@@ -123,6 +145,32 @@ Cancelling either borrower does not cancel the underlying operation. Direct
 `await operation` remains supported, but `create_task(operation)` is not valid:
 an awaitable durable handle is not a coroutine. Do not retry that expression
 assuming the eager operation was rolled back.
+
+To identify the winner of a race, check whether an operation has completed, or
+read its result later, use eager handles with `task.when_any`, or wrap cold
+operations in `asyncio` tasks:
+
+```python
+eager = ctx.as_task_context()
+approval = eager.wait_for_external_event("approval", data_type=bool)
+deadline = eager.create_timer(timedelta(hours=1))
+winner = await task.when_any([approval, deadline])  # The identical handle wins.
+if winner is approval:
+    deadline.cancel()  # Release the losing timer.
+    approved = approval.get_result()
+else:
+    approval.cancel()  # Withdraw the losing wait so it cannot take a later event.
+    report = asyncio.create_task(ctx.call_activity("report", return_type=str))
+    finished = report.done()  # Completion check without waiting.
+    summary = await report  # Result, or the operation's failure.
+```
+
+The race owns its losing handle. An abandoned event wait stays first in line
+and consumes the next matching event, so cancel it when the timer wins, and
+cancel the timer when the event wins. For this event-with-deadline pattern,
+`await ctx.wait_for_external_event(..., timeout=...)` withdraws both
+automatically. A losing handle that is not cancelled stays inspectable through
+`is_complete` and, once complete, `get_result()`.
 
 The worker classifies each orchestrator once, when it is registered:
 
@@ -190,6 +238,12 @@ operations via eager `task.when_all` / `task.when_any`, and entity calls/locks
 where supported by the provider. Functions compatibility contexts also provide
 async `task_all` / `task_any`. Generator and coroutine parents/children may call
 one another through durable sub-orchestrations.
+
+For sub-orchestration results, pass `return_type=Result` to reconstruct a custom
+result type. Unlike activity calls, a child orchestrator's return annotation is
+not used for result reconstruction, even when passing the child function rather
+than its name. Without an explicit `return_type`, the async API returns `Any`;
+with the default JSON converter, a plain JSON object remains a dictionary.
 
 The dispatch-local loop supports FIFO ready callbacks, local futures and tasks,
 `asyncio.create_task`, `asyncio.gather`, `asyncio.sleep`, `asyncio.TaskGroup`,

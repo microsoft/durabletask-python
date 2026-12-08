@@ -577,7 +577,8 @@ class DurableEventLoop(asyncio.AbstractEventLoop):
             closed.pop(id(generator), None)
             self._asyncgens[id(generator)] = generator
 
-    def close(self) -> None:
+    def close(self, finalize: Callable[[], None] | None = None) -> None:
+        """Tear down the dispatch's local tasks, then run *finalize* on this loop."""
         if self.is_running():
             # Orchestrator code always runs inside the loop; only the worker may close it.
             raise RuntimeError(f"loop.close() is not supported in durable orchestrators. {_LOOP_HINT}")
@@ -606,23 +607,28 @@ class DurableEventLoop(asyncio.AbstractEventLoop):
             self._close_asyncgens(closed_asyncgens)
             failure: BaseException | None = self._cleanup_failure
             self._forcing = True
-            # Forced closes run finalizers, so keep this loop and its hooks installed.
+            # Forced closes and finalize() release objects whose finalizers run
+            # user code, so keep this loop and its hooks installed.
             with self._activated():
-                for future in tuple(self._tasks):
-                    if not future.done():
-                        try:
-                            self._force_close(cast(_DurableAsyncTask[Any], future))
-                        except BaseException as error:
-                            # Deliberately broad: a finalizer can raise SystemExit,
-                            # KeyboardInterrupt, or GeneratorExit. Record it (process-control
-                            # exits take precedence) and keep closing the remaining tasks;
-                            # close() re-raises the recorded failure after cleanup finishes.
-                            self._record_cleanup_error(error, "coroutine cleanup")
-                            failure = failure or error
-                        failure = failure or RuntimeError(
-                            "Async cleanup must finish without waiting for durable or external work.")
-                    elif future not in completed_at_close:
-                        self._record_task_failure(future)
+                try:
+                    for future in tuple(self._tasks):
+                        if not future.done():
+                            try:
+                                self._force_close(cast(_DurableAsyncTask[Any], future))
+                            except BaseException as error:
+                                # Deliberately broad: a finalizer can raise SystemExit,
+                                # KeyboardInterrupt, or GeneratorExit. Record it (process-control
+                                # exits take precedence) and keep closing the remaining tasks;
+                                # close() re-raises the recorded failure after cleanup finishes.
+                                self._record_cleanup_error(error, "coroutine cleanup")
+                                failure = failure or error
+                            failure = failure or RuntimeError(
+                                "Async cleanup must finish without waiting for durable or external work.")
+                        elif future not in completed_at_close:
+                            self._record_task_failure(future)
+                finally:
+                    if finalize is not None:
+                        finalize()
             if self._cleanup_failure is not None:
                 raise self._cleanup_failure
             if failure is not None:

@@ -1673,6 +1673,7 @@ class _RuntimeOrchestrationContext(task.OrchestrationContext):
         self._exception_properties_provider = exception_properties_provider
         self._logger = logger
         self._async_loop: DurableEventLoop | None = None
+        self._async_context: task.AsyncOrchestrationContext | None = None
         self._async_cleanup = False
 
     def run(self, orchestrator: Generator[task.Task[Any], Any, Any] | Coroutine[Any, Any, Any]) -> None:
@@ -1685,9 +1686,17 @@ class _RuntimeOrchestrationContext(task.OrchestrationContext):
         self._set_next_task(orchestrator.send(None))
 
     def close(self) -> None:
-        if self._async_loop is not None:
+        if self._async_loop is not None or self._async_context is not None:
             self._async_cleanup = True
-            self._async_loop.close()
+            loop = self._async_loop
+            if loop is None:
+                # The orchestrator returned no coroutine; a loop still provides
+                # the cleanup boundary for operations it created.
+                loop = DurableEventLoop(self, is_complete=lambda: self._is_complete, logger=self._logger)
+            async_context = self._async_context
+            loop.close(
+                async_context._close_unstarted_operations  # pyright: ignore[reportPrivateUsage]
+                if async_context is not None else None)
         elif self._generator is not None:
             self._generator.close()
 
@@ -2761,9 +2770,15 @@ class _OrchestrationExecutor:
                     input = self._data_converter.deserialize(
                         event.executionStarted.input.value, input_type)
 
-                # Layer 4 passes async orchestrators a cold context instead.
                 is_async = self._registry.is_async_orchestrator(event.executionStarted.name, fn)
-                result = fn(ctx, input)
+                if is_async:
+                    async_fn = cast(task.AsyncOrchestrator[Any, Any], fn)
+                    async_ctx = task.AsyncOrchestrationContext(ctx)
+                    ctx._async_context = async_ctx  # pyright: ignore[reportPrivateUsage]
+                    result = async_fn(async_ctx, input)
+                else:
+                    sync_fn = cast(task.SyncOrchestrator[Any, Any], fn)
+                    result = sync_fn(ctx, input)
 
                 if isinstance(result, CoroutineType) and not is_async:
                     result.close()
