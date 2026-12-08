@@ -106,10 +106,9 @@ work locally.
 
 Azure Durable Task Scheduler workers reconnect the originating stream when an
 orchestration, activity, or entity completion or abandonment cannot be confirmed.
-Successful abandonment and `NOT_FOUND` (the worker no longer owns the delivery)
-leave the stream open. If heartbeat expiry wins first, the worker reconnects
-for a silent disconnect. If settlement recovery starts first, heartbeat expiry
-does not cut it short. The worker stops reading; queued deliveries and any
+Successful abandonment leaves the stream open. If heartbeat expiry wins first,
+the worker reconnects for a silent disconnect. If settlement recovery starts
+first, heartbeat expiry does not cut it short. The worker stops reading; queued deliveries and any
 delivery returned by a read already in progress do not start user code. DTS can
 redeliver them after disconnect. Running handlers share one 30-second deadline
 from the first recovery request. Further failures do not extend it. Explicit
@@ -117,13 +116,30 @@ worker shutdown still cancels the stream immediately.
 
 DTS releases the stream's unsettled deliveries asynchronously. Other streams on
 the same channel and task hub keep their deliveries. On redelivery, DTS issues a
-fresh completion token and rejects the old one with `NOT_FOUND`. This does not
-undo external side effects. An activity may have already performed them, or it
-may still be running when the activity is redelivered. In Python, the old and
-new streams share the worker's thread pool and per-type concurrency limits. A
+fresh completion token and rejects the old one with `NOT_FOUND`. The reverse
+is not guaranteed: a missing or inaccessible task hub can return the same
+status before checking the token. The worker treats that response as unconfirmed.
+Disconnecting does not undo external side effects. An activity may have already
+performed them, or it may still be running when redelivered. In Python, the old
+and new streams share the worker's thread pool and per-type concurrency limits. A
 surviving handler still occupies its slot; a redelivery can run concurrently
 if another slot is available or another worker picks it up. Design activity
 side effects to be idempotent.
+
+If DTS repeatedly rejects the same completion (for example, because an activity
+always returns a result larger than the gRPC message limit), the activity can
+run again on every redelivery without making progress. A confirmed abandonment
+also permits redelivery without reconnecting. Reconnect backoff spaces out
+stream recovery attempts; it does not cap delivery attempts or side effects.
+An activity retry policy does not limit redelivery of an unsettled work item.
+
+For oversized results, return a smaller value or store the result externally
+and return a reference. See [large payload externalization](#large-payload-externalization).
+Fix the cause before resuming affected workers; restarting alone does not fix a
+deterministic rejection. Deduplicate external writes with a stable business key,
+not the completion token, which changes on redelivery. A `RESOURCE_EXHAUSTED`
+status alone does not distinguish an oversized message from temporary capacity
+pressure or establish whether the completion committed.
 
 Upgrade `durabletask` and `durabletask.azuremanaged` together to get this
 behavior by default. Upgrading only core retains the older provider's default.

@@ -143,10 +143,11 @@ class _WorkItemStreamOutcome(Enum):
 class _WorkItemStreamRecovery:
     """Settlement and drain state for one GetWorkItems call, never its replacement."""
 
-    def __init__(self, inbox: queue.Queue[Any], reconnect_attempt: int):
+    def __init__(self, inbox: queue.Queue[Any], consecutive_failures: int):
         self._inbox: queue.Queue[Any] | None = inbox
         self.stop_reading = Event()
-        self.reconnect_attempt = reconnect_attempt
+        self.consecutive_failures = consecutive_failures
+        self.reconnect_attempt = 0
         self._condition = Condition()
         self._running = 0
         self._retired = False
@@ -176,12 +177,15 @@ class _WorkItemStreamRecovery:
             remaining = max(0.0, self._drain_deadline - time.monotonic())
             drained = self._condition.wait_for(lambda: self._running == 0, remaining)
             self._retired = True
-            self.reconnect_attempt += 1
             return drained
 
     def request(self) -> None:
         with self._condition:
             if self._inbox is not None:
+                # Keep this reconnect's delay even if a sibling settles during
+                # the drain and resets the backoff for the next stream.
+                self.consecutive_failures += 1
+                self.reconnect_attempt = self.consecutive_failures
                 self._drain_deadline = time.monotonic() + _SETTLEMENT_DRAIN_SECONDS
                 self.stop_reading.set()
                 self._inbox.put(_STREAM_CLOSED_SENTINEL)  # Wake a blocked dispatcher.
@@ -197,17 +201,15 @@ class _WorkItemStreamRecovery:
     def settle(self, rpc: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         try:
             result = rpc(*args, **kwargs)
-        except BaseException as error:
-            ownership_lost = (
-                isinstance(error, grpc.RpcError) and getattr(error, "code", lambda: None)() == grpc.StatusCode.NOT_FOUND
-            )
-            if not ownership_lost:
-                self.request()
+        except BaseException:
+            # Even NOT_FOUND can come from hub routing/access checks rather
+            # than a stale delivery token. Do not infer ownership loss from it.
+            self.request()
             raise
-        if self.reconnect_attempt:
+        if self.consecutive_failures:
             with self._condition:
                 if not self._retired:
-                    self.reconnect_attempt = 0
+                    self.consecutive_failures = 0
         return result
 
 
@@ -1086,7 +1088,7 @@ class TaskHubGrpcWorker:
                 execute_orchestrator = self._execute_orchestrator
                 cancel_orchestrator = self._cancel_orchestrator
                 if recover_settlements:
-                    recovery = _WorkItemStreamRecovery(work_item_queue, recovery.reconnect_attempt if recovery else 0)
+                    recovery = _WorkItemStreamRecovery(work_item_queue, recovery.consecutive_failures if recovery else 0)
                     stub = _SettlementTrackingStub(stub, recovery)
                 else:
                     execute_orchestrator = partial(execute_orchestrator, _on_outcome_uncertain=response_stream.cancel)

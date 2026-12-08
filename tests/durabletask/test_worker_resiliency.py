@@ -915,10 +915,13 @@ async def test_settlement_reconnect_drains_siblings_once_and_ignores_late_failur
     stub.AbandonTaskActivityWorkItem.assert_not_called()
 
 
-def test_settlement_reconnect_backoff_resets_on_settlement_not_health_ping(monkeypatch):
+@pytest.mark.parametrize("confirm_during_drain", [False, True])
+def test_settlement_reconnect_backoff_resets_on_settlement_not_health_ping(monkeypatch, confirm_during_drain):
     worker = TaskHubGrpcWorker(channel=MagicMock(), resiliency_options=GrpcWorkerResiliencyOptions(
         reconnect_on_unconfirmed_outcome=True))
     confirmed = Event()
+    healthy_started = Event()
+    failure_observed = Event()
     late_started = Event()
     release_late = Event()
     late_finished = Event()
@@ -938,8 +941,9 @@ def test_settlement_reconnect_backoff_resets_on_settlement_not_health_ping(monke
     streams = [
         PingingStream([ping, _make_activity_work_item(99, "late"), failing]),
         PingingStream(second_stream()),
-        PingingStream([ping, _make_activity_work_item(completion_token="healthy"),
-                       _make_activity_work_item(completion_token="after-success")]),
+        PingingStream([ping, _make_activity_work_item(3, "healthy"),
+                       _make_activity_work_item(4, "racing-failure")]),
+        PingingStream([ping, failing]),
     ]
 
     def complete(response):
@@ -948,14 +952,19 @@ def test_settlement_reconnect_backoff_resets_on_settlement_not_health_ping(monke
             assert release_late.wait(5)
             return
         if response.completionToken == "healthy":
-            confirmed.set()
+            healthy_started.set()
+            if confirm_during_drain:
+                assert failure_observed.wait(5)
             return
         assert late_started.wait(5)
-        if response.completionToken == "after-success":
-            assert confirmed.wait(5)
+        if response.completionToken == "racing-failure":
+            assert (healthy_started if confirm_during_drain else confirmed).wait(5)
         raise FakeRpcError(grpc.StatusCode.UNAVAILABLE, "unconfirmed completion")
 
     def get_stream(_):
+        if len(streams) == 2:
+            # Only the first stream needs to time out on its surviving handler.
+            monkeypatch.setattr("durabletask.worker._SETTLEMENT_DRAIN_SECONDS", 5)
         if streams:
             return streams.pop(0)
         return _cancel_after_shutdown(worker)()
@@ -969,15 +978,23 @@ def test_settlement_reconnect_backoff_resets_on_settlement_not_health_ping(monke
     monkeypatch.setattr("durabletask.worker.stubs.TaskHubSidecarServiceStub", lambda _: stub)
     monkeypatch.setattr("durabletask.worker.get_full_jitter_delay_seconds", backoff)
     monkeypatch.setattr("durabletask.worker._SETTLEMENT_DRAIN_SECONDS", 0.05)
-    monkeypatch.setattr(worker, "_on_activity_execution_completed",
-                        lambda req: late_finished.set() if req.taskId == 99 else None)
+
+    def finished(req):
+        if req.taskId == 99:
+            late_finished.set()
+        elif req.taskId == 3:
+            confirmed.set()
+        elif req.taskId == 4:
+            failure_observed.set()
+
+    monkeypatch.setattr(worker, "_on_activity_execution_completed", finished)
 
     with worker:
         worker.start()
         assert worker._shutdown.wait(5), "did not reconnect after repeated settlement failures"
 
     assert confirmed.is_set()
-    assert attempts == [1, 2, 1]
+    assert attempts == ([1, 2, 3, 1] if confirm_during_drain else [1, 2, 1, 2])
 
 
 @pytest.mark.parametrize("winner", ["heartbeat", "settlement", "shutdown-during-drain"])

@@ -80,23 +80,26 @@ def test_dts_worker_passes_resiliency_options_to_base_worker():
     assert mock_init.call_args.kwargs["resiliency_options"] is resiliency
 
 
-@pytest.mark.parametrize(("operation", "status", "expected_streams"), [
-    ("complete", grpc.StatusCode.UNAVAILABLE, 2),
-    ("abandon", grpc.StatusCode.UNAVAILABLE, 2),
-    ("abandon", grpc.StatusCode.OK, 1),
+@pytest.mark.parametrize(("operation", "status", "rejections"), [
+    ("complete", grpc.StatusCode.UNAVAILABLE, 1),
+    ("complete", grpc.StatusCode.RESOURCE_EXHAUSTED, 3),
+    ("abandon", grpc.StatusCode.UNAVAILABLE, 3),
+    ("abandon", grpc.StatusCode.OK, 3),
     ("abandon", grpc.StatusCode.NOT_FOUND, 1),
     ("complete", grpc.StatusCode.NOT_FOUND, 1),
 ])
-def test_dts_recovers_activity_on_live_stream(monkeypatch, operation, status, expected_streams):
-    disconnected = Event()
+def test_dts_recovers_activity_on_live_stream(monkeypatch, operation, status, rejections):
     retry_on_same_stream = Event()
     completed = Event()
     streams = []
+    tokens = []
+    effects = []
     completions = []
     abandonments = []
 
-    def delivery(token):
-        return pb.WorkItem(completionToken=token, activityRequest=pb.ActivityRequest(
+    def delivery():
+        tokens.append(f"delivery-{len(tokens) + 1}")
+        return pb.WorkItem(completionToken=tokens[-1], activityRequest=pb.ActivityRequest(
             name="work", orchestrationInstance=pb.OrchestrationInstance(instanceId="instance")))
 
     class Sidecar(stubs.TaskHubSidecarServiceServicer):
@@ -104,44 +107,42 @@ def test_dts_recovers_activity_on_live_stream(monkeypatch, operation, status, ex
             return empty_pb2.Empty()
 
         def GetWorkItems(self, request, context):
-            first = not streams
-            streams.append(request)
             closed = Event()
             context.add_callback(closed.set)
-            if first:
-                context.add_callback(disconnected.set)
-                yield delivery("original")
-            else:
-                # Model DTS: a replacement stream cannot receive an unsettled
-                # delivery until the originating stream releases ownership.
-                if not disconnected.wait(3):
-                    context.abort(grpc.StatusCode.FAILED_PRECONDITION, "original stream still owns delivery")
-                yield delivery("redelivered")
+            # A rejected settlement, including a hub-level NOT_FOUND, hasn't
+            # released this delivery. Only disconnect or accepted abandon does.
+            if streams and not streams[-1].wait(3):
+                context.abort(grpc.StatusCode.FAILED_PRECONDITION, "previous stream still owns delivery")
+            streams.append(closed)
+            yield delivery()
             while not closed.wait(0.01):
                 yield pb.WorkItem(healthPing=pb.HealthPing())
-                if first and retry_on_same_stream.is_set():
+                if retry_on_same_stream.is_set():
                     retry_on_same_stream.clear()
-                    yield delivery("redelivered")
+                    yield delivery()
 
         def CompleteActivityTask(self, request, context):
             completions.append(request)
-            if request.completionToken == "original":
-                if status == grpc.StatusCode.NOT_FOUND:
-                    retry_on_same_stream.set()
-                context.abort(status, "first completion was not accepted")
+            if len(request.result.value) > 64:
+                context.abort(status, "completion not accepted")
             completed.set()
             return empty_pb2.Empty()
 
         def AbandonTaskActivityWorkItem(self, request, context):
             abandonments.append(request.completionToken)
-            if status in (grpc.StatusCode.OK, grpc.StatusCode.NOT_FOUND):
-                retry_on_same_stream.set()
             if status != grpc.StatusCode.OK:
-                context.abort(status, "first abandonment failed")
+                context.abort(status, "abandonment not accepted")
+            retry_on_same_stream.set()
             return empty_pb2.Empty()
 
     def work(ctx, _):
-        return "done"
+        effects.append(ctx.orchestration_id)
+        # Simulate correcting the result after observing repeated redelivery.
+        return "x" * 100 if len(effects) <= rejections else "done"
+
+    def fail_upload_of_large_result(response, *args, **kwargs):
+        if len(response.result.value) > 64:
+            raise OSError("upload unavailable")
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         server = grpc.server(pool)
@@ -157,18 +158,17 @@ def test_dts_recovers_activity_on_live_stream(monkeypatch, operation, status, ex
             ) as worker:
                 worker.add_activity(work)
                 if operation == "abandon":
-                    monkeypatch.setattr("durabletask.worker.payload_helpers.externalize_payloads",
-                                        Mock(side_effect=[OSError("upload unavailable"), None]))
+                    monkeypatch.setattr("durabletask.worker.payload_helpers.externalize_payloads", fail_upload_of_large_result)
                 worker.start()
                 assert completed.wait(5), "worker left an unsettled activity on a live stream"
         finally:
             server.stop(0).wait()
 
-    assert len(streams) == expected_streams
-    assert [r.completionToken for r in completions] == (
-        ["original", "redelivered"] if operation == "complete" else ["redelivered"])
+    assert effects == ["instance"] * (rejections + 1)
+    assert len(streams) == (1 if status == grpc.StatusCode.OK else rejections + 1)
+    assert [r.completionToken for r in completions] == (tokens if operation == "complete" else tokens[-1:])
     assert completions[-1].result.value == '"done"'
-    assert abandonments == (["original"] if operation == "abandon" else [])
+    assert abandonments == (tokens[:-1] if operation == "abandon" else [])
 
 
 def test_dts_worker_completes_unexpected_teardown_failure():
