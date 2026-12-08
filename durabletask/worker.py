@@ -7,13 +7,14 @@ import itertools
 import json
 import logging
 import os
+import queue
 import time
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Coroutine, Generator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from threading import Event, Lock, Thread
-from types import GeneratorType
+from threading import Condition, Event, Lock, Thread
+from types import CoroutineType, GeneratorType
 from enum import Enum
 from functools import partial
 from typing import Any, Self, TypeVar, cast, overload
@@ -50,6 +51,7 @@ from durabletask.internal.grpc_resiliency import (
 from durabletask.payload import helpers as payload_helpers
 from durabletask import task
 from durabletask.internal.grpc_interceptor import DefaultClientInterceptorImpl
+from durabletask.internal.asyncio_loop import DurableEventLoop
 from durabletask.payload.store import PayloadStore
 from durabletask.serialization import DataConverter, JsonDataConverter
 
@@ -59,15 +61,8 @@ T = TypeVar("T")
 DATETIME_STRING_FORMAT = '%Y-%m-%dT%H:%M:%S.%fZ'
 DEFAULT_MAXIMUM_TIMER_INTERVAL = timedelta(days=3)
 _STREAM_CLOSED_SENTINEL = object()
+_SETTLEMENT_DRAIN_SECONDS = 30.0
 _WorkItem = tuple[Callable[..., Any], Callable[..., Any], tuple[Any, ...], dict[str, Any]]
-
-
-def _is_control_flow_exception(error: BaseException) -> bool:
-    control_flow_types = (asyncio.CancelledError, GeneratorExit, KeyboardInterrupt, SystemExit)
-    if isinstance(error, BaseExceptionGroup):
-        group = cast(BaseExceptionGroup[BaseException], error)
-        return group.subgroup(control_flow_types) is not None
-    return isinstance(error, control_flow_types)
 
 
 class ConcurrencyOptions:
@@ -143,6 +138,106 @@ class _WorkItemStreamOutcome(Enum):
     GRACEFUL_CLOSE_BEFORE_FIRST_MESSAGE = "graceful_close_before_first_message"
     GRACEFUL_CLOSE_AFTER_MESSAGE = "graceful_close_after_message"
     SILENT_DISCONNECT = "silent_disconnect"
+
+
+class _WorkItemStreamRecovery:
+    """Settlement and drain state for one GetWorkItems call, never its replacement."""
+
+    def __init__(self, inbox: queue.Queue[Any], consecutive_failures: int):
+        self._inbox: queue.Queue[Any] | None = inbox
+        self.stop_reading = Event()
+        self.consecutive_failures = consecutive_failures
+        self.reconnect_attempt = 0
+        self._condition = Condition()
+        self._running = 0
+        self._retired = False
+        self._drain_deadline: float | None = None
+
+    @property
+    def draining(self) -> bool:
+        with self._condition:
+            return self._drain_deadline is not None
+
+    def try_start(self) -> bool:
+        with self._condition:
+            if self.stop_reading.is_set():
+                return False
+            self._running += 1
+            return True
+
+    def finish_item(self) -> None:
+        with self._condition:
+            self._running -= 1
+            if self._running == 0 and self._drain_deadline is not None:
+                self._condition.notify()
+
+    def drain(self) -> bool:
+        with self._condition:
+            assert self._drain_deadline is not None
+            remaining = max(0.0, self._drain_deadline - time.monotonic())
+            drained = self._condition.wait_for(lambda: self._running == 0, remaining)
+            self._retired = True
+            return drained
+
+    def request(self) -> None:
+        with self._condition:
+            if self._inbox is not None:
+                # Keep this reconnect's delay even if a sibling settles during
+                # the drain and resets the backoff for the next stream.
+                self.consecutive_failures += 1
+                self.reconnect_attempt = self.consecutive_failures
+                self._drain_deadline = time.monotonic() + _SETTLEMENT_DRAIN_SECONDS
+                self.stop_reading.set()
+                self._inbox.put(_STREAM_CLOSED_SENTINEL)  # Wake a blocked dispatcher.
+                self._inbox = None
+
+    def on_silent_disconnect(self) -> None:
+        with self._condition:
+            if not self.stop_reading.is_set():
+                self.stop_reading.set()
+                self._retired = True
+                self._inbox = None  # A late settlement failure cannot start a drain.
+
+    def settle(self, rpc: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        try:
+            result = rpc(*args, **kwargs)
+        except BaseException:
+            # Even NOT_FOUND can come from hub routing/access checks rather
+            # than a stale delivery token. Do not infer ownership loss from it.
+            self.request()
+            raise
+        if self.consecutive_failures:
+            with self._condition:
+                if not self._retired:
+                    self.consecutive_failures = 0
+        return result
+
+
+def _receive_work_item(inbox: queue.Queue[Any], timeout: float | None, owner: _WorkItemStreamRecovery | None) -> Any:
+    try:
+        return inbox.get(timeout=timeout)
+    except queue.Empty:
+        # Arbitrate at expiry, before handing control back to the dispatcher.
+        # This timer bounds the inbox wait, not the blocking gRPC read.
+        if owner is not None:
+            owner.on_silent_disconnect()
+        raise
+
+
+class _SettlementTrackingStub:
+    """Observe the six settlement RPCs on this stream without changing dispatch handler signatures."""
+
+    def __init__(self, stub: Any, owner: _WorkItemStreamRecovery):
+        self._stub = stub
+        self.CompleteOrchestratorTask = partial(owner.settle, stub.CompleteOrchestratorTask)
+        self.CompleteActivityTask = partial(owner.settle, stub.CompleteActivityTask)
+        self.CompleteEntityTask = partial(owner.settle, stub.CompleteEntityTask)
+        self.AbandonTaskOrchestratorWorkItem = partial(owner.settle, stub.AbandonTaskOrchestratorWorkItem)
+        self.AbandonTaskActivityWorkItem = partial(owner.settle, stub.AbandonTaskActivityWorkItem)
+        self.AbandonTaskEntityWorkItem = partial(owner.settle, stub.AbandonTaskEntityWorkItem)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stub, name)
 
 
 @dataclass
@@ -357,6 +452,7 @@ class _Registry:
 
     def __init__(self):
         self.orchestrators = {}
+        self._orchestrator_kinds: dict[str, tuple[task.Orchestrator[Any, Any], bool]] = {}
         self.activities = {}
         self.entities = {}
 
@@ -374,10 +470,19 @@ class _Registry:
         if name in self.orchestrators:
             raise ValueError(f"A '{name}' orchestrator already exists.")
 
+        # Classify once so wrapper problems surface at registration, not dispatch.
+        is_async = shared.is_async_callable(fn)
         self.orchestrators[name] = fn
+        self._orchestrator_kinds[name] = (fn, is_async)
 
     def get_orchestrator(self, name: str) -> task.Orchestrator[Any, Any] | None:
         return self.orchestrators.get(name)
+
+    def is_async_orchestrator(self, name: str, fn: task.Orchestrator[Any, Any]) -> bool:
+        kind = self._orchestrator_kinds.get(name)
+        if kind is not None and kind[0] is fn:
+            return kind[1]
+        return shared.is_async_callable(fn)
 
     def add_activity(self, fn: task.Activity[TInput, TOutput]) -> str:
         if fn is None:
@@ -536,6 +641,7 @@ class TaskHubGrpcWorker:
 
     _response_stream: Any | None = None
     _interceptors: list[shared.ClientInterceptor] | None = None
+    _default_reconnect_on_unconfirmed_outcome = False
 
     def __init__(
             self,
@@ -793,14 +899,18 @@ class TaskHubGrpcWorker:
         current_stub: Any | None = None
         current_reader_thread: Thread | None = None
         conn_retry_count = 0
+        recover_settlements = self._resiliency_options.reconnect_on_unconfirmed_outcome
+        if recover_settlements is None:
+            recover_settlements = self._default_reconnect_on_unconfirmed_outcome
+        recovery: _WorkItemStreamRecovery | None = None
         failure_tracker = FailureTracker(
             threshold=self._resiliency_options.channel_recreate_failure_threshold,
         )
         in_flight_channel_tracker = _InFlightChannelTracker()
 
-        def get_reconnect_delay_seconds() -> float:
+        def get_reconnect_delay_seconds(attempt: int) -> float:
             return get_full_jitter_delay_seconds(
-                conn_retry_count,
+                attempt,
                 base_seconds=self._resiliency_options.reconnect_backoff_base_seconds,
                 cap_seconds=self._resiliency_options.reconnect_backoff_cap_seconds,
             )
@@ -829,12 +939,35 @@ class TaskHubGrpcWorker:
         def wrap_with_release(
                 handler: Callable[..., Any],
                 release: Callable[[], None],
+                owner: _WorkItemStreamRecovery | None,
+                hand_off_on_error: bool = False,
         ) -> Callable[..., Any]:
+            if owner is None:
+                def untracked(*args: Any, **kwargs: Any) -> Any:
+                    try:
+                        return handler(*args, **kwargs)
+                    finally:
+                        release()
+                return untracked
+
             def wrapped(*args: Any, **kwargs: Any) -> Any:
+                # Check on the executor thread, not at queue submission: a
+                # saturated pool can start this callback after its stream drains.
+                if not owner.try_start():
+                    release()
+                    return
+                release_on_exit = True
                 try:
                     return handler(*args, **kwargs)
+                except Exception:
+                    # Keep the channel available for the manager's abandonment
+                    # handler. It too must pass admission before using the token.
+                    release_on_exit = not hand_off_on_error
+                    raise
                 finally:
-                    release()
+                    owner.finish_item()
+                    if release_on_exit:
+                        release()
 
             return wrapped
 
@@ -850,8 +983,8 @@ class TaskHubGrpcWorker:
             release = in_flight_channel_tracker.acquire(channel)
             try:
                 submit_func(
-                    wrap_with_release(handler, release),
-                    wrap_with_release(cancellation_handler, release),
+                    wrap_with_release(handler, release, recovery, hand_off_on_error=True),
+                    wrap_with_release(cancellation_handler, release, recovery),
                     request,
                     stub,
                     completion_token,
@@ -919,7 +1052,7 @@ class TaskHubGrpcWorker:
                             )
                     invalidate_connection(recreate_channel=recreate_channel)
                     conn_retry_count += 1
-                    delay = get_reconnect_delay_seconds()
+                    delay = get_reconnect_delay_seconds(conn_retry_count)
                     self._logger.warning(
                         f"Connection failed, retrying in {delay:.2f} seconds (attempt {conn_retry_count})"
                     )
@@ -951,42 +1084,54 @@ class TaskHubGrpcWorker:
                 )
 
                 # Use a thread to read from the blocking gRPC stream and forward to asyncio
-                import queue
-
                 work_item_queue: queue.Queue[Any] = queue.Queue()
+                execute_orchestrator = self._execute_orchestrator
+                cancel_orchestrator = self._cancel_orchestrator
+                if recover_settlements:
+                    recovery = _WorkItemStreamRecovery(work_item_queue, recovery.consecutive_failures if recovery else 0)
+                    stub = _SettlementTrackingStub(stub, recovery)
+                else:
+                    execute_orchestrator = partial(execute_orchestrator, _on_outcome_uncertain=response_stream.cancel)
+                    cancel_orchestrator = partial(cancel_orchestrator, _on_outcome_uncertain=response_stream.cancel)
                 saw_message = False
 
-                def stream_reader(response_stream: Any = response_stream) -> None:
+                def stream_reader(response_stream: Any, inbox: queue.Queue[Any],
+                                  owner: _WorkItemStreamRecovery | None) -> None:
                     try:
-                        for work_item in response_stream:
-                            work_item_queue.put(work_item)
-                        work_item_queue.put(_STREAM_CLOSED_SENTINEL)
+                        items = iter(response_stream)
+                        while owner is None or not owner.stop_reading.is_set():
+                            try:
+                                work_item = next(items)
+                            except StopIteration:
+                                break
+                            inbox.put(work_item)
+                        inbox.put(_STREAM_CLOSED_SENTINEL)
                     except Exception as e:
-                        work_item_queue.put(e)
+                        inbox.put(e)
 
-                import threading
-
-                current_reader_thread = threading.Thread(target=stream_reader, daemon=True)
+                current_reader_thread = Thread(
+                    target=stream_reader, args=(response_stream, work_item_queue, recovery), daemon=True)
                 current_reader_thread.start()
                 loop = asyncio.get_running_loop()
                 queue_timeout = (
                     self._resiliency_options.silent_disconnect_timeout_seconds or None
                 )
+                receive = partial(_receive_work_item, work_item_queue, queue_timeout, recovery)
                 stream_outcome = None
                 while not self._shutdown.is_set():
                     try:
-                        work_item = await asyncio.wait_for(
-                            loop.run_in_executor(None, work_item_queue.get),
-                            timeout=queue_timeout,
-                        )
-                    except TimeoutError:
-                        work_item = None
+                        work_item = await loop.run_in_executor(None, receive)
+                    except queue.Empty:
                         stream_outcome = self._classify_stream_outcome(
                             saw_message=saw_message,
                             timed_out=True,
                         )
                         break
 
+                    if recovery is not None and recovery.stop_reading.is_set():
+                        # Prefetched but undispatched deliveries remain with the
+                        # scheduler. Do not start new handlers while draining.
+                        break
                     if work_item is _STREAM_CLOSED_SENTINEL:
                         stream_outcome = self._classify_stream_outcome(
                             saw_message=saw_message,
@@ -1009,14 +1154,8 @@ class TaskHubGrpcWorker:
                         if work_item.HasField("orchestratorRequest"):
                             submit_work_item(
                                 self._async_worker_manager.submit_orchestration,
-                                partial(
-                                    self._execute_orchestrator,
-                                    _on_outcome_uncertain=response_stream.cancel,
-                                ),
-                                partial(
-                                    self._cancel_orchestrator,
-                                    _on_outcome_uncertain=response_stream.cancel,
-                                ),
+                                execute_orchestrator,
+                                cancel_orchestrator,
                                 work_item.orchestratorRequest,
                                 stub,
                                 work_item.completionToken,
@@ -1060,6 +1199,20 @@ class TaskHubGrpcWorker:
                         self._logger.warning(f"Error in work item stream: {e}")
                         raise
 
+                if self._shutdown.is_set():
+                    break
+                if recovery is not None and recovery.draining:
+                    self._logger.warning("Draining the work-item stream after an unconfirmed settlement")
+                    drained = await asyncio.to_thread(recovery.drain)
+                    if self._shutdown.is_set():
+                        break
+                    if not drained:
+                        self._logger.warning("Work-item stream drain timed out; running work may be redelivered")
+                    invalidate_connection()
+                    delay = get_reconnect_delay_seconds(recovery.reconnect_attempt)
+                    if await asyncio.to_thread(self._shutdown.wait, delay):
+                        break
+                    continue
                 if stream_outcome is _WorkItemStreamOutcome.GRACEFUL_CLOSE_BEFORE_FIRST_MESSAGE:
                     self._logger.info(
                         "Work item stream closed before receiving the first message"
@@ -1080,7 +1233,7 @@ class TaskHubGrpcWorker:
                     )
                     invalidate_connection(recreate_channel=recreate_channel)
                     conn_retry_count += 1
-                    delay = get_reconnect_delay_seconds()
+                    delay = get_reconnect_delay_seconds(conn_retry_count)
                     if self._shutdown.wait(delay):
                         break
                     continue
@@ -1119,14 +1272,14 @@ class TaskHubGrpcWorker:
                         f"Application-level gRPC error ({error_code}): {rpc_error}"
                     )
                 conn_retry_count += 1
-                delay = get_reconnect_delay_seconds()
+                delay = get_reconnect_delay_seconds(conn_retry_count)
                 if self._shutdown.wait(delay):
                     break
             except Exception as ex:
                 invalidate_connection(close_channel=True)
                 self._logger.warning(f"Unexpected error: {ex}")
                 conn_retry_count += 1
-                delay = get_reconnect_delay_seconds()
+                delay = get_reconnect_delay_seconds(conn_retry_count)
                 if self._shutdown.wait(delay):
                     break
         invalidate_connection(close_channel=True)
@@ -1433,6 +1586,7 @@ class TaskHubGrpcWorker:
                     completionToken=completionToken,
                 )
 
+            completion_attempted = False
             try:
                 # Externalize any large payloads in the response
                 try:
@@ -1455,8 +1609,11 @@ class TaskHubGrpcWorker:
                             isNonRetriable=True,
                         ),
                     )
+                completion_attempted = True
                 stub.CompleteActivityTask(res)
             except Exception as ex:
+                if not completion_attempted and isinstance(stub, _SettlementTrackingStub):
+                    raise  # No RPC attempted: the manager can safely abandon.
                 self._logger.exception(
                     f"Failed to deliver activity response for '{req.name}#{req.taskId}' of orchestration ID '{instance_id}' to sidecar: {ex}"
                 )
@@ -1568,6 +1725,7 @@ class TaskHubGrpcWorker:
             operationInfos=operation_infos,
         )
 
+        completion_attempted = False
         try:
             # Externalize any large payloads in the response
             try:
@@ -1600,8 +1758,11 @@ class TaskHubGrpcWorker:
                     completionToken=completionToken,
                     operationInfos=operation_infos,
                 )
+            completion_attempted = True
             stub.CompleteEntityTask(batch_result)
         except Exception as ex:
+            if not completion_attempted and isinstance(stub, _SettlementTrackingStub):
+                raise
             self._logger.exception(
                 f"Failed to deliver entity response for '{entity_instance_id}' of orchestration ID '{instance_id}' to sidecar: {ex}")
 
@@ -1669,22 +1830,54 @@ class _RuntimeOrchestrationContext(task.OrchestrationContext):
         self._data_converter = data_converter
         self._exception_properties_provider = exception_properties_provider
         self._logger = logger
+        self._async_loop: DurableEventLoop | None = None
+        self._async_context: task.AsyncOrchestrationContext | None = None
+        self._async_cleanup = False
 
-    def run(self, generator: Generator[task.Task[Any], Any, Any]) -> None:
-        self._generator = generator
-        # TODO: Do something with this task
-        task = next(generator)  # this starts the generator
-        # TODO: Check if the task is null?
-        self._previous_task = task
+    def run(self, orchestrator: Generator[task.Task[Any], Any, Any] | Coroutine[Any, Any, Any]) -> None:
+        if isinstance(orchestrator, Coroutine):
+            self._async_loop = DurableEventLoop(
+                self, is_complete=lambda: self._is_complete, logger=self._logger)
+            self._async_loop.start(orchestrator)
+            return
+        self._generator = orchestrator
+        self._set_next_task(orchestrator.send(None))
+
+    def close(self) -> None:
+        if self._async_loop is not None or self._async_context is not None:
+            self._async_cleanup = True
+            loop = self._async_loop
+            if loop is None:
+                # The orchestrator returned no coroutine; a loop still provides
+                # the cleanup boundary for operations it created.
+                loop = DurableEventLoop(self, is_complete=lambda: self._is_complete, logger=self._logger)
+            async_context = self._async_context
+            loop.close(
+                async_context._close_unstarted_operations  # pyright: ignore[reportPrivateUsage]
+                if async_context is not None else None)
+        elif self._generator is not None:
+            self._generator.close()
+
+    def _set_next_task(self, next_task: Any) -> None:
+        if not isinstance(next_task, task.Task):
+            raise TypeError(
+                "The orchestrator generator yielded a non-Task object. "
+                "Generator orchestrators must yield durabletask.Task objects. "
+                "Use async def and await for asyncio composition."
+            )
+        self._previous_task = next_task
 
     def resume(self) -> None:
+        if self._async_loop is not None:
+            self._async_loop.resume()
+            return
         if self._generator is None:
             # This is never expected unless maybe there's an issue with the history
             raise TypeError(
-                "The orchestrator generator is not initialized! Was the orchestration history corrupted?"
+                "The orchestrator is not initialized! Was the orchestration history corrupted?"
             )
 
-        # We can resume the generator only if the previously yielded task
+        # We can resume the generator only if the previous task
         # has reached a completed state. The only time this won't be the
         # case is if the user yielded on a WhenAll task and there are still
         # outstanding child tasks that need to be completed.
@@ -1699,9 +1892,7 @@ class _RuntimeOrchestrationContext(task.OrchestrationContext):
                 # This will either return a Task or raise StopIteration if it's done.
                 next_task = self._generator.send(self._previous_task.get_result())
 
-            if not isinstance(next_task, task.Task):
-                raise TypeError("The orchestrator generator yielded a non-Task object")
-            self._previous_task = next_task
+            self._set_next_task(next_task)
 
     def set_complete(
             self,
@@ -1830,8 +2021,14 @@ class _RuntimeOrchestrationContext(task.OrchestrationContext):
         return current_actions
 
     def next_sequence_number(self) -> int:
+        self._check_durable_work_allowed()
         self._sequence_number += 1
         return self._sequence_number
+
+    def _check_durable_work_allowed(self) -> None:
+        """Reject durable scheduling, event waits, and event consumption during async teardown."""
+        if self._async_cleanup:
+            raise RuntimeError("Dispatch cleanup cannot schedule durable work; use normal orchestrator control flow.")
 
     @property
     def instance_id(self) -> str:
@@ -2219,6 +2416,10 @@ class _RuntimeOrchestrationContext(task.OrchestrationContext):
             # _exit_critical_section both from the EntityLock and the continue_as_new logic. We must keep both calls in
             # case the user code crashes after calling continue_as_new but before the EntityLock object is exited.
             return
+        if self._async_cleanup:
+            # Lock disposal during local teardown is not a durable release; the
+            # pre-teardown response already carries any release this dispatch owns.
+            return
         for entity_unlock_message in self._entity_context.emit_lock_release_messages():
             task_id = self.next_sequence_number()
             action = pb.OrchestratorAction(id=task_id, sendEntityMessage=entity_unlock_message)
@@ -2241,6 +2442,8 @@ class _RuntimeOrchestrationContext(task.OrchestrationContext):
         # event with the given name so that we can resume the generator when it
         # arrives. If there are multiple events with the same name, we return
         # them in the order they were received.
+        # Teardown must neither consume a buffered event nor register a new wait.
+        self._check_durable_work_allowed()
         external_event_task: task.CancellableTask[Any] = task.CancellableTask(expected_type=data_type)
         event_name = name.casefold()
         event_list = self._received_events.get(event_name, None)
@@ -2474,7 +2677,7 @@ class _OrchestrationExecutor:
                 ctx.set_failed(ex)
 
             except BaseException as ex:
-                if _is_control_flow_exception(ex):
+                if pe.is_control_flow_exception(ex):
                     raise
                 self._logger.error(
                     f"{instance_id}: Orchestrator {orchestration_name} exited unexpectedly.",
@@ -2508,7 +2711,7 @@ class _OrchestrationExecutor:
             result = ExecutionResults(
                 actions=actions, encoded_custom_status=ctx._encoded_custom_status,  # pyright: ignore[reportPrivateUsage]
                 orchestration_trace_context=ctx._orchestration_trace_context,  # pyright: ignore[reportPrivateUsage]
-                # Snapshot before generator teardown can exit a critical section.
+                # Snapshot before orchestrator teardown can exit a critical section.
                 entity_lock_releases=list(ctx._entity_context.get_lock_release_messages()),  # pyright: ignore[reportPrivateUsage]
             )
             if unexpected_failure and result.entity_lock_releases:
@@ -2524,34 +2727,33 @@ class _OrchestrationExecutor:
         finally:
             # Close after building the response, so the orchestrator's finally
             # blocks do not change the actions or custom status we return.
-            if ctx._generator is not None:  # pyright: ignore[reportPrivateUsage]
-                try:
-                    ctx._generator.close()  # pyright: ignore[reportPrivateUsage]
-                except (Exception, asyncio.CancelledError):
-                    cleanup_name = next(
-                        (e.executionStarted.name for e in new_events if e.HasField("executionStarted")),
-                        orchestration_name,
-                    )
-                    self._logger.warning(
-                        f"{instance_id}: Failed to close orchestrator {cleanup_name} generator.",
-                        exc_info=True,
-                    )
-                except BaseException as ex:
-                    self._logger.error(
-                        f"{instance_id}: Orchestrator {orchestration_name} generator teardown exited unexpectedly.",
-                        exc_info=True,
-                    )
-                    if not dispatch_exited:
-                        if _is_control_flow_exception(ex) or result is None:
-                            raise
-                        # Keep an existing failure rather than mask its cause.
-                        if not any(
-                            action.HasField("completeOrchestration")
-                            and action.completeOrchestration.orchestrationStatus == pb.ORCHESTRATION_STATUS_FAILED
-                            for action in result.actions
-                        ):
-                            result = result.as_failed(ph.new_failure_details(
-                                ex, self._exception_properties_provider, self._logger))
+            try:
+                ctx.close()
+            except (Exception, asyncio.CancelledError):
+                cleanup_name = next(
+                    (e.executionStarted.name for e in new_events if e.HasField("executionStarted")),
+                    orchestration_name,
+                )
+                self._logger.warning(
+                    f"{instance_id}: Failed to close orchestrator {cleanup_name}.",
+                    exc_info=True,
+                )
+            except BaseException as ex:
+                self._logger.error(
+                    f"{instance_id}: Orchestrator {orchestration_name} teardown exited unexpectedly.",
+                    exc_info=True,
+                )
+                if not dispatch_exited:
+                    if pe.is_control_flow_exception(ex) or result is None:
+                        raise
+                    # Keep an existing failure rather than mask its cause.
+                    if not any(
+                        action.HasField("completeOrchestration")
+                        and action.completeOrchestration.orchestrationStatus == pb.ORCHESTRATION_STATUS_FAILED
+                        for action in result.actions
+                    ):
+                        result = result.as_failed(ph.new_failure_details(
+                            ex, self._exception_properties_provider, self._logger))
         assert result is not None
         return result
 
@@ -2726,12 +2928,39 @@ class _OrchestrationExecutor:
                     input = self._data_converter.deserialize(
                         event.executionStarted.input.value, input_type)
 
-                result = fn(
-                    ctx, input
-                )  # this does not execute the generator, only creates it
-                if isinstance(result, GeneratorType):
-                    # Start the orchestrator's generator function
-                    ctx.run(cast(Generator[task.Task[Any], Any, Any], result))
+                is_async = self._registry.is_async_orchestrator(event.executionStarted.name, fn)
+                if is_async:
+                    async_fn = cast(task.AsyncOrchestrator[Any, Any], fn)
+                    async_ctx = task.AsyncOrchestrationContext(ctx)
+                    ctx._async_context = async_ctx  # pyright: ignore[reportPrivateUsage]
+                    result = async_fn(async_ctx, input)
+                else:
+                    sync_fn = cast(task.SyncOrchestrator[Any, Any], fn)
+                    result = sync_fn(ctx, input)
+
+                if isinstance(result, CoroutineType) and not is_async:
+                    result.close()
+                    raise TypeError(
+                        "A synchronous orchestrator returned a coroutine. Declare the orchestrator, "
+                        "or the decorator wrapper around it, with 'async def'. On Python 3.12+, a "
+                        "synchronous wrapper can instead be marked with inspect.markcoroutinefunction()."
+                    )
+                if is_async and not isinstance(result, CoroutineType):
+                    if isinstance(result, GeneratorType):
+                        result.close()
+                    raise TypeError(
+                        "An async orchestrator must return a coroutine. A callable classified as "
+                        "async, such as a wrapper marked with inspect.markcoroutinefunction(), must "
+                        "return the coroutine of the orchestrator it wraps."
+                    )
+                if isinstance(result, (GeneratorType, CoroutineType)):
+                    # Both protocols suspend on durable tasks and finish with StopIteration.
+                    ctx.run(cast(Generator[task.Task[Any], Any, Any] | Coroutine[Any, Any, Any], result))
+                elif inspect.isasyncgen(result):
+                    raise TypeError(
+                        "Async generator orchestrators are not supported. "
+                        "Use async def with await, not yield."
+                    )
                 else:
                     # This is an orchestrator that doesn't schedule any tasks
                     ctx.set_complete(result, pb.ORCHESTRATION_STATUS_COMPLETED)
@@ -3943,7 +4172,10 @@ class _AsyncWorkerManager:
             await self._run_func(func, *args, **kwargs)
         except Exception as work_exception:
             self._logger.error(f"Uncaught error while processing work item, item will be abandoned: {work_exception}")
-            await self._run_func(cancellation_func, *args, **kwargs)
+            try:
+                await self._run_func(cancellation_func, *args, **kwargs)
+            except Exception:
+                self._logger.exception("Could not confirm work-item abandonment")
         finally:
             try:
                 queue.task_done()

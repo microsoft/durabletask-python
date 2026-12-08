@@ -13,9 +13,23 @@ ADDED
 accept public `OrchestrationIdReusePolicy` values to control duplicate instance
 IDs without changing backend defaults. See [ID reuse](../docs/features.md#orchestration-id-reuse).
 Core release and dependency minimum updates are coordinated in the dedicated release PR.
+- With the corresponding core SDK, `DurableTaskSchedulerWorker` accepts
+`async def` orchestrators in preview, with an automatically supplied async
+context, cold durable operations, and supported asyncio composition. The API
+and replay behavior may change before general availability. Event waits support
+owned cancellation and timeouts; remote operations are not cancelled by local
+waiter cancellation.
+See the [async contract](../docs/async-orchestrators.md) for dispatch cleanup
+and replay/upgrade precautions. Requires a `durabletask` release with async
+orchestrator support.
 
 FIXED
 
+- After upgrading both core and the Scheduler provider, workers automatically
+reconnect when a completion or abandonment cannot be confirmed, so work is not
+left assigned to an otherwise healthy stream. Older workers keep their previous
+behavior during rollout. Running activities can overlap redelivery after the
+drain timeout. See [worker stream recovery](../docs/supported-patterns.md#grpc-worker-stream-recovery).
 - With the corresponding core `durabletask` SDK update, Azure Managed spans use
 the `Microsoft.DurableTask` OpenTelemetry instrumentation scope. Update queries,
 dashboards, and collector filters that match the previous `durabletask` scope.
