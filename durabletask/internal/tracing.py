@@ -85,7 +85,7 @@ except ImportError:  # pragma: no cover
 OTEL_AVAILABLE = _OTEL_AVAILABLE
 
 # The instrumentation scope name used when creating spans.
-_TRACER_NAME = "durabletask"
+_TRACER_NAME = "Microsoft.DurableTask"
 _SPAN_EMISSION_SUPPRESSED: ContextVar[bool] = ContextVar(
     "durabletask_span_emission_suppressed",
     default=False,

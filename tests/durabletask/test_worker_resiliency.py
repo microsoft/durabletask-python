@@ -2,10 +2,11 @@
 # Licensed under the MIT License.
 
 import asyncio
-import grpc
-from threading import Event, Timer
+import logging
+from threading import Event, Thread, Timer
 from unittest.mock import MagicMock
 
+import grpc
 import pytest
 
 from durabletask.grpc_options import GrpcWorkerResiliencyOptions
@@ -71,6 +72,20 @@ class BlockingResponseStream:
     def cancel(self):
         self.cancelled = True
         self._cancel_event.set()
+
+
+class PingingStream:
+    def __init__(self, items):
+        self.items = items
+        self.closed = Event()
+
+    def __iter__(self):
+        yield from self.items
+        while not self.closed.wait(0.01):
+            yield pb.WorkItem(healthPing=pb.HealthPing())
+
+    def cancel(self):
+        self.closed.set()
 
 
 class DummyWorkerManager:
@@ -831,6 +846,355 @@ async def test_orchestrator_delivery_failure_reconnects_live_work_item_stream(mo
     first_stub.CompleteOrchestratorTask.assert_called_once()
     first_stub.AbandonTaskOrchestratorWorkItem.assert_not_called()
     next_stub.GetWorkItems.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expire", [False, True])
+async def test_settlement_reconnect_drains_siblings_once_and_ignores_late_failures(monkeypatch, caplog, expire):
+    worker = TaskHubGrpcWorker(channel=MagicMock(), logger=logging.getLogger(__name__),
+                               resiliency_options=GrpcWorkerResiliencyOptions(reconnect_on_unconfirmed_outcome=True))
+    sibling_started = Event()
+    release_sibling = Event()
+    late_failure = Event()
+    fresh_completion = Event()
+    both_entities_settling = Event()
+    first = PingingStream([
+        _make_activity_work_item(),
+        pb.WorkItem(entityRequest=pb.EntityBatchRequest(instanceId="@e@one"), completionToken="one"),
+        pb.WorkItem(entityRequestV2=pb.EntityRequest(instanceId="@e@two"), completionToken="two"),
+    ])
+
+    def replacement_items():
+        assert late_failure.wait(5)
+        yield _make_activity_work_item(task_id=2, completion_token="fresh")
+
+    replacement = PingingStream(replacement_items())
+    stub = MagicMock()
+    stub.GetWorkItems.side_effect = [first, replacement]
+    monkeypatch.setattr("durabletask.worker.stubs.TaskHubSidecarServiceStub", lambda _: stub)
+    monkeypatch.setattr("durabletask.worker.get_full_jitter_delay_seconds", lambda *a, **kw: 0)
+    if expire:
+        monkeypatch.setattr("durabletask.worker._SETTLEMENT_DRAIN_SECONDS", 0.05)
+
+    def settle_activity(response):
+        if response.completionToken == "fresh":
+            fresh_completion.set()
+            return
+        sibling_started.set()
+        assert release_sibling.wait(5)
+        raise FakeRpcError(grpc.StatusCode.UNAVAILABLE, "activity completion unconfirmed")
+
+    def settle_entity(_):
+        if stub.CompleteEntityTask.call_count == 2:
+            both_entities_settling.set()
+        assert both_entities_settling.wait(5) and sibling_started.wait(5)
+        raise FakeRpcError(grpc.StatusCode.UNAVAILABLE, "entity completion unconfirmed")
+
+    stub.CompleteActivityTask.side_effect = settle_activity
+    stub.CompleteEntityTask.side_effect = settle_entity
+    monkeypatch.setattr(worker, "_on_activity_execution_completed",
+                        lambda req: late_failure.set() if req.taskId == 1 else None)
+    with worker:
+        worker.start()
+        try:
+            await _wait_for_condition(both_entities_settling.is_set)
+            if expire:
+                await _wait_for_condition(lambda: worker._response_stream is replacement)
+            else:
+                # The dispatcher has begun draining; the sibling is still pending.
+                await _wait_for_condition(lambda: "Draining the work-item stream" in caplog.text)
+                assert not first.closed.is_set()
+        finally:
+            release_sibling.set()
+        await _wait_for_condition(fresh_completion.is_set)
+        assert not replacement.closed.is_set()
+
+    assert stub.GetWorkItems.call_count == 2
+    assert {c.args[0].completionToken for c in stub.CompleteEntityTask.call_args_list} == {"one", "two"}
+    stub.AbandonTaskEntityWorkItem.assert_not_called()
+    stub.AbandonTaskActivityWorkItem.assert_not_called()
+
+
+@pytest.mark.parametrize("confirm_during_drain", [False, True])
+def test_settlement_reconnect_backoff_resets_on_settlement_not_health_ping(monkeypatch, confirm_during_drain):
+    worker = TaskHubGrpcWorker(channel=MagicMock(), resiliency_options=GrpcWorkerResiliencyOptions(
+        reconnect_on_unconfirmed_outcome=True))
+    confirmed = Event()
+    healthy_started = Event()
+    failure_observed = Event()
+    late_started = Event()
+    release_late = Event()
+    late_finished = Event()
+    attempts = []
+    stub = MagicMock()
+    ping = pb.WorkItem(healthPing=pb.HealthPing())
+    failing = _make_activity_work_item()
+
+    def second_stream():
+        # A success arriving from the retired first stream must not clear
+        # the replacement's backoff, even if its RPC really was accepted.
+        release_late.set()
+        assert late_finished.wait(5)
+        yield ping
+        yield failing
+
+    streams = [
+        PingingStream([ping, _make_activity_work_item(99, "late"), failing]),
+        PingingStream(second_stream()),
+        PingingStream([ping, _make_activity_work_item(3, "healthy"),
+                       _make_activity_work_item(4, "racing-failure")]),
+        PingingStream([ping, failing]),
+    ]
+
+    def complete(response):
+        if response.completionToken == "late":
+            late_started.set()
+            assert release_late.wait(5)
+            return
+        if response.completionToken == "healthy":
+            healthy_started.set()
+            if confirm_during_drain:
+                assert failure_observed.wait(5)
+            return
+        assert late_started.wait(5)
+        if response.completionToken == "racing-failure":
+            assert (healthy_started if confirm_during_drain else confirmed).wait(5)
+        raise FakeRpcError(grpc.StatusCode.UNAVAILABLE, "unconfirmed completion")
+
+    def get_stream(_):
+        if len(streams) == 2:
+            # Only the first stream needs to time out on its surviving handler.
+            monkeypatch.setattr("durabletask.worker._SETTLEMENT_DRAIN_SECONDS", 5)
+        if streams:
+            return streams.pop(0)
+        return _cancel_after_shutdown(worker)()
+
+    def backoff(attempt, **_):
+        attempts.append(attempt)
+        return 0
+
+    stub.GetWorkItems.side_effect = get_stream
+    stub.CompleteActivityTask.side_effect = complete
+    monkeypatch.setattr("durabletask.worker.stubs.TaskHubSidecarServiceStub", lambda _: stub)
+    monkeypatch.setattr("durabletask.worker.get_full_jitter_delay_seconds", backoff)
+    monkeypatch.setattr("durabletask.worker._SETTLEMENT_DRAIN_SECONDS", 0.05)
+
+    def finished(req):
+        if req.taskId == 99:
+            late_finished.set()
+        elif req.taskId == 3:
+            confirmed.set()
+        elif req.taskId == 4:
+            failure_observed.set()
+
+    monkeypatch.setattr(worker, "_on_activity_execution_completed", finished)
+
+    with worker:
+        worker.start()
+        assert worker._shutdown.wait(5), "did not reconnect after repeated settlement failures"
+
+    assert confirmed.is_set()
+    assert attempts == ([1, 2, 3, 1] if confirm_during_drain else [1, 2, 1, 2])
+
+
+@pytest.mark.parametrize("winner", ["heartbeat", "settlement", "shutdown-during-drain"])
+def test_heartbeat_and_settlement_arbitrate_before_cancelling_transport(monkeypatch, winner):
+    heartbeat = 0.15
+    worker = TaskHubGrpcWorker(channel=MagicMock(), resiliency_options=GrpcWorkerResiliencyOptions(
+        reconnect_on_unconfirmed_outcome=True, silent_disconnect_timeout_seconds=heartbeat))
+    sibling_running = Event()
+    allow_sibling = Event()
+    failure_running = Event()
+    fail = Event()
+    failure_finished = Event()
+    read_pending = Event()
+    return_delivery = Event()
+    delivery_returned = Event()
+    read_again = Event()
+    closed = Event()
+    replacement_opened = Event()
+
+    class Stream:
+        def __iter__(self):
+            yield _make_activity_work_item(1, "sibling")
+            yield _make_activity_work_item(2, "failure")
+            while not (sibling_running.is_set() and failure_running.is_set()):
+                if closed.wait(0.01):
+                    return
+                yield pb.WorkItem(healthPing=pb.HealthPing())
+            read_pending.set()
+            if winner != "heartbeat":
+                fail.set()
+            assert return_delivery.wait(5)
+            if not closed.is_set():
+                delivery_returned.set()
+                yield _make_activity_work_item(3, "not-admitted")
+                read_again.set()
+                assert closed.wait(5)
+
+        def cancel(self):
+            closed.set()
+            return_delivery.set()
+
+    def complete(response):
+        if response.completionToken == "sibling":
+            sibling_running.set()
+            assert allow_sibling.wait(5)
+        elif response.completionToken == "failure":
+            failure_running.set()
+            assert fail.wait(5)
+            raise FakeRpcError(grpc.StatusCode.UNAVAILABLE, "settlement failed")
+
+    def streams():
+        yield Stream()
+        replacement_opened.set()
+        yield PingingStream([])
+
+    classify = worker._classify_stream_outcome
+
+    def classify_after_failure(*, saw_message, timed_out):
+        if timed_out and winner == "heartbeat":
+            # Deliver the settlement failure after expiry but before the
+            # dispatcher acts on it. It must not delay transport cancellation.
+            fail.set()
+            assert failure_finished.wait(5)
+        return classify(saw_message=saw_message, timed_out=timed_out)
+
+    stub = MagicMock()
+    stub.GetWorkItems.side_effect = streams()
+    stub.CompleteActivityTask.side_effect = complete
+    monkeypatch.setattr(worker, "_classify_stream_outcome", classify_after_failure)
+    monkeypatch.setattr(worker, "_on_activity_execution_completed",
+                        lambda req: failure_finished.set() if req.taskId == 2 else None)
+    monkeypatch.setattr("durabletask.worker.stubs.TaskHubSidecarServiceStub", lambda _: stub)
+    monkeypatch.setattr("durabletask.worker.get_full_jitter_delay_seconds", lambda *a, **kw: 0)
+
+    stop_thread = None
+    with worker:
+        worker.start()
+        try:
+            assert read_pending.wait(5)
+            if winner == "heartbeat":
+                assert replacement_opened.wait(3), "silent stream waited for the still-running sibling"
+                assert closed.is_set()
+            else:
+                assert failure_finished.wait(5)
+                assert not closed.wait(heartbeat * 2), "heartbeat cancelled the pending transport read"
+                if winner == "settlement":
+                    return_delivery.set()
+                    assert delivery_returned.wait(5)
+                    allow_sibling.set()
+                    assert replacement_opened.wait(3)
+                    assert not read_again.is_set()
+                else:
+                    # stop() must cancel the transport before waiting for handlers.
+                    stop_thread = Thread(target=worker.stop)
+                    stop_thread.start()
+                    assert closed.wait(3)
+        finally:
+            fail.set()
+            allow_sibling.set()
+            return_delivery.set()
+            if stop_thread is not None:
+                stop_thread.join(timeout=5)
+                assert not stop_thread.is_alive()
+
+    assert stub.GetWorkItems.call_count == (1 if winner == "shutdown-during-drain" else 2)
+    assert {call.args[0].completionToken for call in stub.CompleteActivityTask.call_args_list} == {"sibling", "failure"}
+
+
+def test_saturated_executor_does_not_start_queued_delivery_on_retired_stream(monkeypatch):
+    channel = MagicMock()
+    worker = TaskHubGrpcWorker(
+        concurrency_options=ConcurrencyOptions(maximum_thread_pool_workers=1),
+        resiliency_options=GrpcWorkerResiliencyOptions(reconnect_on_unconfirmed_outcome=True))
+    queued = Event()
+    reconnected = Event()
+    completed = Event()
+    executions = []
+
+    def test_activity(ctx, _):
+        executions.append(ctx.task_id)
+        return "done"
+
+    worker.add_activity(test_activity)
+    manager = worker._async_worker_manager
+    submit = manager.submit_activity
+
+    def submit_activity(handler, cancel, req, stub, token):
+        submit(handler, cancel, req, stub, token)
+        if token == "queued":
+            queued.set()
+
+    def hold_executor(req):
+        if req.taskId == 1:
+            assert reconnected.wait(5)
+
+    first = PingingStream([
+        _make_activity_work_item(1, "failed"), _make_activity_work_item(2, "queued")])
+    replacement = PingingStream([_make_activity_work_item(2, "fresh")])
+    stub = MagicMock()
+
+    def get_stream(_):
+        if first.closed.is_set():
+            reconnected.set()
+            return replacement
+        return first
+
+    def complete(response):
+        if response.completionToken == "failed":
+            assert queued.wait(5)
+            raise FakeRpcError(grpc.StatusCode.UNAVAILABLE, "completion unconfirmed")
+        if response.completionToken == "fresh":
+            completed.set()
+
+    stub.GetWorkItems.side_effect = get_stream
+    stub.CompleteActivityTask.side_effect = complete
+    monkeypatch.setattr(manager, "submit_activity", submit_activity)
+    monkeypatch.setattr(worker, "_on_activity_execution_completed", hold_executor)
+    monkeypatch.setattr("durabletask.worker.shared.get_grpc_channel", lambda *a, **kw: channel)
+    monkeypatch.setattr("durabletask.worker.stubs.TaskHubSidecarServiceStub", lambda _: stub)
+    monkeypatch.setattr("durabletask.worker._SETTLEMENT_DRAIN_SECONDS", 0.05)
+    monkeypatch.setattr("durabletask.worker.get_full_jitter_delay_seconds", lambda *a, **kw: 0)
+
+    with worker:
+        worker.start()
+        assert completed.wait(5)
+
+    assert executions == [1, 2]
+    assert [c.args[0].completionToken for c in stub.CompleteActivityTask.call_args_list] == ["failed", "fresh"]
+    stub.AbandonTaskActivityWorkItem.assert_not_called()
+    channel.close.assert_called_once()
+
+
+def test_generic_worker_keeps_stream_after_unconfirmed_activity_completion(monkeypatch):
+    worker = TaskHubGrpcWorker(channel=MagicMock())
+    first_finished = Event()
+    second_completed = Event()
+
+    def deliveries():
+        yield _make_activity_work_item()
+        assert first_finished.wait(5)
+        yield _make_activity_work_item(task_id=2, completion_token="unrelated")
+
+    def complete(response):
+        if response.taskId == 1:
+            raise FakeRpcError(grpc.StatusCode.UNAVAILABLE, "completion unconfirmed")
+        second_completed.set()
+
+    stream = PingingStream(deliveries())
+    stub = MagicMock()
+    stub.GetWorkItems.return_value = stream
+    stub.CompleteActivityTask.side_effect = complete
+    monkeypatch.setattr("durabletask.worker.stubs.TaskHubSidecarServiceStub", lambda _: stub)
+    monkeypatch.setattr(worker, "_on_activity_execution_completed", lambda _: first_finished.set())
+
+    with worker:
+        worker.start()
+        assert second_completed.wait(5)
+        assert not stream.closed.is_set()
+        stub.GetWorkItems.assert_called_once()
+        stub.AbandonTaskActivityWorkItem.assert_not_called()
 
 
 @pytest.mark.asyncio

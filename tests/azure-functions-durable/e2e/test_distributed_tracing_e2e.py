@@ -61,6 +61,7 @@ def test_user_span_correlates_to_host_without_worker_lifecycle_duplicates(
         (
             span.get("name"),
             span.get("scopeName"),
+            _attribute_value(span["resource"], "service.name"),
             span.get("traceId"),
             span.get("spanId"),
             span.get("parentSpanId"),
@@ -70,12 +71,16 @@ def test_user_span_correlates_to_host_without_worker_lifecycle_duplicates(
     assert len(starter_spans) == 1, summary
     assert starter_spans[0].get("traceId") == user_span.get("traceId"), summary
     assert len(parent_spans) == 1, summary
-    assert parent_spans[0].get("scopeName") != "durabletask"
+    worker_service = _attribute_value(user_span["resource"], "service.name")
+    assert worker_service == "durable-functions-python-worker", summary
+    parent_service = _attribute_value(parent_spans[0]["resource"], "service.name")
+    assert parent_service != worker_service, summary
     assert parent_spans[0].get("spanId") != starter_spans[0].get("spanId"), summary
 
     python_lifecycle_spans = [
         span for span in spans
         if span.get("traceId") == user_span.get("traceId")
-        if span.get("scopeName") == "durabletask"
+        if span.get("scopeName") == "Microsoft.DurableTask"
+        if _attribute_value(span["resource"], "service.name") == worker_service
     ]
-    assert python_lifecycle_spans == []
+    assert python_lifecycle_spans == [], summary

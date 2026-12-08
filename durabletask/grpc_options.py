@@ -104,13 +104,19 @@ class GrpcChannelOptions:
 
 @dataclass(slots=True, kw_only=True)
 class GrpcWorkerResiliencyOptions:
-    """Configuration for worker-side gRPC resiliency behavior."""
+    """Configuration for worker-side gRPC resiliency behavior.
+
+    ``reconnect_on_unconfirmed_outcome`` defaults to enabled for Azure Durable
+    Task Scheduler and disabled elsewhere. Enable it only for backends that
+    release deliveries on stream disconnect and reject stale completion tokens.
+    """
 
     hello_timeout_seconds: float = 30.0
     silent_disconnect_timeout_seconds: float = 120.0
     channel_recreate_failure_threshold: int = 5
     reconnect_backoff_base_seconds: float = 1.0
     reconnect_backoff_cap_seconds: float = 30.0
+    reconnect_on_unconfirmed_outcome: bool | None = None
 
     def __post_init__(self) -> None:
         if self.hello_timeout_seconds <= 0:
