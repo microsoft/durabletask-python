@@ -3,14 +3,18 @@
 
 import asyncio
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from threading import Event, Thread, Timer
 from unittest.mock import MagicMock
 
 import grpc
 import pytest
+from google.protobuf import empty_pb2
 
-from durabletask.grpc_options import GrpcWorkerResiliencyOptions
+from durabletask.grpc_options import GrpcChannelOptions, GrpcWorkerResiliencyOptions
 from durabletask.internal import orchestrator_service_pb2 as pb
+from durabletask.internal import orchestrator_service_pb2_grpc as rpc
+from durabletask.internal.worker_cookies import StreamCookies, worker_service_url
 from durabletask.worker import (
     _AsyncWorkerManager,
     ConcurrencyOptions,
@@ -135,6 +139,83 @@ def _make_activity_work_item(
         ),
         completionToken=completion_token,
     )
+
+
+def test_secure_stream_cookies_respect_the_channel_target():
+    url = worker_service_url('grpcs://dns:///worker.example:443', False)
+    assert url is not None
+    cookies = StreamCookies.from_metadata(url, [
+        ('set-cookie', 'route=one; Domain=worker.example; Secure'),
+        ('set-cookie', 'other=two; Domain=other.example; Secure'),
+    ])
+    assert cookies is not None and cookies.header_for('CompleteActivityTask') == 'route=one'
+    assert worker_service_url('unix:///tmp/worker.sock', True) is None
+    options = GrpcChannelOptions(raw_options=[('grpc.default_authority', 'other.example')])
+    assert worker_service_url('worker.example', True, options) is None
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_settlements_return_their_own_stream_cookies_after_reconnect(monkeypatch, recover):
+    observations = {}
+    streams = []
+    fresh_settled, both_settled, stop = Event(), Event(), Event()
+
+    class Sidecar(rpc.TaskHubSidecarServiceServicer):
+        def Hello(self, request, context):
+            assert 'cookie' not in dict(context.invocation_metadata())
+            return empty_pb2.Empty()
+
+        def GetWorkItems(self, request, context):
+            assert 'cookie' not in dict(context.invocation_metadata())
+            token = 'old' if not streams else 'new'
+            streams.append(token)
+            context.send_initial_metadata((
+                ('set-cookie', f'route={token}; Path=/; HttpOnly'),
+                ('set-cookie', 'unrelated=other; Path=/elsewhere'),
+                ('set-cookie', 'private=value; Secure'),
+                ('set-cookie', 'expired=value; Max-Age=0'),
+            ))
+            yield _make_activity_work_item(completion_token=token)
+            if token == 'new':
+                stop.wait(5)
+
+        def record(self, token, context):
+            metadata = dict(context.invocation_metadata())
+            observations[token] = (metadata.get('cookie'), metadata.get('x-worker'))
+            (fresh_settled if token == 'new' else both_settled).set()
+
+        def CompleteActivityTask(self, request, context):
+            self.record(request.completionToken, context)
+            return pb.CompleteTaskResponse()
+
+        def AbandonTaskActivityWorkItem(self, request, context):
+            self.record(request.completionToken, context)
+            return pb.AbandonActivityTaskResponse()
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        server = grpc.server(pool)
+        rpc.add_TaskHubSidecarServiceServicer_to_server(Sidecar(), server)
+        port = server.add_insecure_port('127.0.0.1:0')
+        server.start()
+        worker = TaskHubGrpcWorker(host_address=f'127.0.0.1:{port}', metadata=[('x-worker', 'sample')],
+                                   resiliency_options=GrpcWorkerResiliencyOptions(reconnect_on_unconfirmed_outcome=recover))
+
+        def settle(req, stub, token):
+            if token == 'old':
+                assert fresh_settled.wait(5)
+                worker._cancel_activity(req, stub, token)
+            else:
+                _complete_activity_request(req, stub, token)
+
+        monkeypatch.setattr(worker, '_execute_activity', settle)
+        try:
+            worker.start()
+            assert both_settled.wait(8)
+            assert observations == {'new': ('route=new', 'sample'), 'old': ('route=old', 'sample')}
+        finally:
+            worker.stop()
+            stop.set()
+            server.stop(0).wait()
 
 
 async def _wait_for_condition(predicate, *, timeout: float = 2.0):

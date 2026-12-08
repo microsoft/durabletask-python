@@ -195,12 +195,7 @@ def get_default_host_address() -> str:
     return "localhost:4001"
 
 
-def get_grpc_channel(
-        host_address: str | None,
-        secure_channel: bool = False,
-        interceptors: Sequence[ClientInterceptor] | None = None,
-        channel_options: GrpcChannelOptions | None = None) -> grpc.Channel:
-
+def grpc_target(host_address: str | None, secure_channel: bool) -> tuple[str, bool]:
     if host_address is None:
         host_address = get_default_host_address()
 
@@ -217,6 +212,16 @@ def get_grpc_channel(
             # remove the protocol from the host name
             host_address = host_address[len(protocol):]
             break
+
+    return host_address, secure_channel
+
+
+def get_grpc_channel(
+        host_address: str | None,
+        secure_channel: bool = False,
+        interceptors: Sequence[ClientInterceptor] | None = None,
+        channel_options: GrpcChannelOptions | None = None) -> grpc.Channel:
+    host_address, secure_channel = grpc_target(host_address, secure_channel)
 
     # Create the base channel
     options = channel_options.to_grpc_options() if channel_options is not None else None

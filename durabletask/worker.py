@@ -33,6 +33,7 @@ from durabletask.entities.entity_operation_failed_exception import EntityOperati
 from durabletask.internal import helpers
 from durabletask.internal.entity_state_shim import StateShim
 from durabletask.internal.helpers import new_timestamp
+from durabletask.internal.worker_cookies import StreamCookies, worker_service_url
 from durabletask.entities import DurableEntity, EntityLock, EntityInstanceId, EntityContext
 from durabletask.internal.json_encode_output_exception import JsonEncodeOutputException
 from durabletask.internal.orchestration_entity_context import OrchestrationEntityContext
@@ -224,20 +225,25 @@ def _receive_work_item(inbox: queue.Queue[Any], timeout: float | None, owner: _W
         raise
 
 
-class _SettlementTrackingStub:
-    """Observe the six settlement RPCs on this stream without changing dispatch handler signatures."""
+class _StreamSettlementStub:
+    """Bind settlement calls to the stream that delivered the work item."""
 
-    def __init__(self, stub: Any, owner: _WorkItemStreamRecovery):
+    def __init__(self, stub: Any, owner: _WorkItemStreamRecovery | None, cookies: StreamCookies | None):
         self._stub = stub
-        self.CompleteOrchestratorTask = partial(owner.settle, stub.CompleteOrchestratorTask)
-        self.CompleteActivityTask = partial(owner.settle, stub.CompleteActivityTask)
-        self.CompleteEntityTask = partial(owner.settle, stub.CompleteEntityTask)
-        self.AbandonTaskOrchestratorWorkItem = partial(owner.settle, stub.AbandonTaskOrchestratorWorkItem)
-        self.AbandonTaskActivityWorkItem = partial(owner.settle, stub.AbandonTaskActivityWorkItem)
-        self.AbandonTaskEntityWorkItem = partial(owner.settle, stub.AbandonTaskEntityWorkItem)
+        self.recovery = owner
+        self._cookies = cookies
 
     def __getattr__(self, name: str) -> Any:
-        return getattr(self._stub, name)
+        rpc = getattr(self._stub, name)
+        if name in ('CompleteOrchestratorTask', 'CompleteActivityTask', 'CompleteEntityTask',
+                    'AbandonTaskOrchestratorWorkItem', 'AbandonTaskActivityWorkItem', 'AbandonTaskEntityWorkItem'):
+            if self._cookies is not None:
+                header = self._cookies.header_for(name)
+                if header:
+                    rpc = partial(rpc, metadata=(('cookie', header),))
+            if self.recovery is not None:
+                rpc = partial(self.recovery.settle, rpc)
+        return rpc
 
 
 @dataclass
@@ -907,6 +913,9 @@ class TaskHubGrpcWorker:
             threshold=self._resiliency_options.channel_recreate_failure_threshold,
         )
         in_flight_channel_tracker = _InFlightChannelTracker()
+        # A caller-owned channel does not expose its authority or transport security.
+        service_url = (worker_service_url(self._host_address, self._secure_channel, self._channel_options)
+                       if self._owns_channel else None)
 
         def get_reconnect_delay_seconds(attempt: int) -> float:
             return get_full_jitter_delay_seconds(
@@ -1089,7 +1098,6 @@ class TaskHubGrpcWorker:
                 cancel_orchestrator = self._cancel_orchestrator
                 if recover_settlements:
                     recovery = _WorkItemStreamRecovery(work_item_queue, recovery.consecutive_failures if recovery else 0)
-                    stub = _SettlementTrackingStub(stub, recovery)
                 else:
                     execute_orchestrator = partial(execute_orchestrator, _on_outcome_uncertain=response_stream.cancel)
                     cancel_orchestrator = partial(cancel_orchestrator, _on_outcome_uncertain=response_stream.cancel)
@@ -1143,6 +1151,13 @@ class TaskHubGrpcWorker:
                         if isinstance(work_item, Exception):
                             raise work_item
 
+                        if not saw_message:
+                            # Initial metadata is available once the first message (including a ping) arrives.
+                            cookies = None
+                            if service_url and isinstance(response_stream, grpc.Call):
+                                cookies = StreamCookies.from_metadata(service_url, response_stream.initial_metadata() or ())
+                            if recovery or cookies:
+                                stub = _StreamSettlementStub(stub, recovery, cookies)
                         saw_message = True
                         request_type = work_item.WhichOneof("request")
                         self._logger.debug(f'Received "{request_type}" work item')
@@ -1612,7 +1627,7 @@ class TaskHubGrpcWorker:
                 completion_attempted = True
                 stub.CompleteActivityTask(res)
             except Exception as ex:
-                if not completion_attempted and isinstance(stub, _SettlementTrackingStub):
+                if not completion_attempted and isinstance(stub, _StreamSettlementStub) and stub.recovery is not None:
                     raise  # No RPC attempted: the manager can safely abandon.
                 self._logger.exception(
                     f"Failed to deliver activity response for '{req.name}#{req.taskId}' of orchestration ID '{instance_id}' to sidecar: {ex}"
@@ -1761,7 +1776,7 @@ class TaskHubGrpcWorker:
             completion_attempted = True
             stub.CompleteEntityTask(batch_result)
         except Exception as ex:
-            if not completion_attempted and isinstance(stub, _SettlementTrackingStub):
+            if not completion_attempted and isinstance(stub, _StreamSettlementStub) and stub.recovery is not None:
                 raise
             self._logger.exception(
                 f"Failed to deliver entity response for '{entity_instance_id}' of orchestration ID '{instance_id}' to sidecar: {ex}")

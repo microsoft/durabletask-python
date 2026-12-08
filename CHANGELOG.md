@@ -42,6 +42,8 @@ non-Task first yield scheduled its work and then failed later with an
 
 FIXED
 
+- On SDK-created gRPC channels, workers now return cookies from the work stream
+when completing or abandoning its work, so load balancers can preserve affinity.
 - gRPC workers can opt into stream recovery for unconfirmed activity, entity,
 and orchestration outcomes on backends that release deliveries on disconnect.
 See [worker stream recovery](docs/supported-patterns.md#grpc-worker-stream-recovery).

@@ -25,6 +25,8 @@ orchestrator support.
 
 FIXED
 
+- With the corresponding core SDK update, workers using SDK-created channels
+return the work stream's affinity cookie when completing or abandoning its work.
 - After upgrading both core and the Scheduler provider, workers automatically
 reconnect when a completion or abandonment cannot be confirmed, so work is not
 left assigned to an otherwise healthy stream. Older workers keep their previous
