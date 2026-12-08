@@ -3,7 +3,7 @@
 
 import asyncio
 import logging
-from threading import Event, Timer
+from threading import Event, Thread, Timer
 from unittest.mock import MagicMock
 
 import grpc
@@ -978,6 +978,112 @@ def test_settlement_reconnect_backoff_resets_on_settlement_not_health_ping(monke
 
     assert confirmed.is_set()
     assert attempts == [1, 2, 1]
+
+
+@pytest.mark.parametrize("winner", ["heartbeat", "settlement", "shutdown-during-drain"])
+def test_heartbeat_and_settlement_arbitrate_before_cancelling_transport(monkeypatch, winner):
+    heartbeat = 0.15
+    worker = TaskHubGrpcWorker(channel=MagicMock(), resiliency_options=GrpcWorkerResiliencyOptions(
+        reconnect_on_unconfirmed_outcome=True, silent_disconnect_timeout_seconds=heartbeat))
+    sibling_running = Event()
+    allow_sibling = Event()
+    failure_running = Event()
+    fail = Event()
+    failure_finished = Event()
+    read_pending = Event()
+    return_delivery = Event()
+    delivery_returned = Event()
+    read_again = Event()
+    closed = Event()
+    replacement_opened = Event()
+
+    class Stream:
+        def __iter__(self):
+            yield _make_activity_work_item(1, "sibling")
+            yield _make_activity_work_item(2, "failure")
+            while not (sibling_running.is_set() and failure_running.is_set()):
+                if closed.wait(0.01):
+                    return
+                yield pb.WorkItem(healthPing=pb.HealthPing())
+            read_pending.set()
+            if winner != "heartbeat":
+                fail.set()
+            assert return_delivery.wait(5)
+            if not closed.is_set():
+                delivery_returned.set()
+                yield _make_activity_work_item(3, "not-admitted")
+                read_again.set()
+                assert closed.wait(5)
+
+        def cancel(self):
+            closed.set()
+            return_delivery.set()
+
+    def complete(response):
+        if response.completionToken == "sibling":
+            sibling_running.set()
+            assert allow_sibling.wait(5)
+        elif response.completionToken == "failure":
+            failure_running.set()
+            assert fail.wait(5)
+            raise FakeRpcError(grpc.StatusCode.UNAVAILABLE, "settlement failed")
+
+    def streams():
+        yield Stream()
+        replacement_opened.set()
+        yield PingingStream([])
+
+    classify = worker._classify_stream_outcome
+
+    def classify_after_failure(*, saw_message, timed_out):
+        if timed_out and winner == "heartbeat":
+            # Deliver the settlement failure after expiry but before the
+            # dispatcher acts on it. It must not delay transport cancellation.
+            fail.set()
+            assert failure_finished.wait(5)
+        return classify(saw_message=saw_message, timed_out=timed_out)
+
+    stub = MagicMock()
+    stub.GetWorkItems.side_effect = streams()
+    stub.CompleteActivityTask.side_effect = complete
+    monkeypatch.setattr(worker, "_classify_stream_outcome", classify_after_failure)
+    monkeypatch.setattr(worker, "_on_activity_execution_completed",
+                        lambda req: failure_finished.set() if req.taskId == 2 else None)
+    monkeypatch.setattr("durabletask.worker.stubs.TaskHubSidecarServiceStub", lambda _: stub)
+    monkeypatch.setattr("durabletask.worker.get_full_jitter_delay_seconds", lambda *a, **kw: 0)
+
+    stop_thread = None
+    with worker:
+        worker.start()
+        try:
+            assert read_pending.wait(5)
+            if winner == "heartbeat":
+                assert replacement_opened.wait(3), "silent stream waited for the still-running sibling"
+                assert closed.is_set()
+            else:
+                assert failure_finished.wait(5)
+                assert not closed.wait(heartbeat * 2), "heartbeat cancelled the pending transport read"
+                if winner == "settlement":
+                    return_delivery.set()
+                    assert delivery_returned.wait(5)
+                    allow_sibling.set()
+                    assert replacement_opened.wait(3)
+                    assert not read_again.is_set()
+                else:
+                    # stop() must cancel the transport before waiting for handlers.
+                    stop_thread = Thread(target=worker.stop)
+                    stop_thread.start()
+                    assert closed.wait(3)
+        finally:
+            fail.set()
+            allow_sibling.set()
+            return_delivery.set()
+            if stop_thread is not None:
+                stop_thread.join(timeout=5)
+                assert not stop_thread.is_alive()
+
+    assert stub.GetWorkItems.call_count == (1 if winner == "shutdown-during-drain" else 2)
+    assert {call.args[0].completionToken for call in stub.CompleteActivityTask.call_args_list} == {"sibling", "failure"}
 
 
 def test_saturated_executor_does_not_start_queued_delivery_on_retired_stream(monkeypatch):

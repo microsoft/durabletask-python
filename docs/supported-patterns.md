@@ -96,15 +96,22 @@ work locally.
 Azure Durable Task Scheduler workers reconnect the originating stream when an
 orchestration, activity, or entity completion or abandonment cannot be confirmed.
 Successful abandonment and `NOT_FOUND` (the worker no longer owns the delivery)
-leave the stream open. When recovery starts, queued deliveries from that stream
-no longer start user code. The worker gives running handlers up to 30 seconds
-to finish before it cancels that stream; it does not cancel the handlers.
+leave the stream open. If heartbeat expiry wins first, the worker reconnects
+for a silent disconnect. If settlement recovery starts first, heartbeat expiry
+does not cut it short. The worker stops reading; queued deliveries and any
+delivery returned by a read already in progress do not start user code. DTS can
+redeliver them after disconnect. Running handlers share one 30-second deadline
+from the first recovery request. Further failures do not extend it. Explicit
+worker shutdown still cancels the stream immediately.
 
 DTS releases the stream's unsettled deliveries asynchronously. Other streams on
 the same channel and task hub keep their deliveries. On redelivery, DTS issues a
 fresh completion token and rejects the old one with `NOT_FOUND`. This does not
 undo external side effects. An activity may have already performed them, or it
-may still be running when another worker starts the redelivery. Design activity
+may still be running when the activity is redelivered. In Python, the old and
+new streams share the worker's thread pool and per-type concurrency limits. A
+surviving handler still occupies its slot; a redelivery can run concurrently
+if another slot is available or another worker picks it up. Design activity
 side effects to be idempotent.
 
 Upgrade `durabletask` and `durabletask.azuremanaged` together to get this

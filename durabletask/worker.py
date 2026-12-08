@@ -152,16 +152,21 @@ class _WorkItemStreamRecovery:
 
     def __init__(self, inbox: queue.Queue[Any], reconnect_attempt: int):
         self._inbox: queue.Queue[Any] | None = inbox
-        self.requested = Event()
+        self.stop_reading = Event()
         self.reconnect_attempt = reconnect_attempt
         self._condition = Condition()
         self._running = 0
         self._retired = False
         self._drain_deadline: float | None = None
 
+    @property
+    def draining(self) -> bool:
+        with self._condition:
+            return self._drain_deadline is not None
+
     def try_start(self) -> bool:
         with self._condition:
-            if self.requested.is_set():
+            if self.stop_reading.is_set():
                 return False
             self._running += 1
             return True
@@ -169,7 +174,7 @@ class _WorkItemStreamRecovery:
     def finish_item(self) -> None:
         with self._condition:
             self._running -= 1
-            if self._running == 0 and self.requested.is_set():
+            if self._running == 0 and self._drain_deadline is not None:
                 self._condition.notify()
 
     def drain(self) -> bool:
@@ -185,9 +190,16 @@ class _WorkItemStreamRecovery:
         with self._condition:
             if self._inbox is not None:
                 self._drain_deadline = time.monotonic() + _SETTLEMENT_DRAIN_SECONDS
-                self.requested.set()
+                self.stop_reading.set()
                 self._inbox.put(_STREAM_CLOSED_SENTINEL)  # Wake a blocked dispatcher.
                 self._inbox = None
+
+    def on_silent_disconnect(self) -> None:
+        with self._condition:
+            if not self.stop_reading.is_set():
+                self.stop_reading.set()
+                self._retired = True
+                self._inbox = None  # A late settlement failure cannot start a drain.
 
     def settle(self, rpc: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         try:
@@ -204,6 +216,17 @@ class _WorkItemStreamRecovery:
                 if not self._retired:
                     self.reconnect_attempt = 0
         return result
+
+
+def _receive_work_item(inbox: queue.Queue[Any], timeout: float | None, owner: _WorkItemStreamRecovery | None) -> Any:
+    try:
+        return inbox.get(timeout=timeout)
+    except queue.Empty:
+        # Arbitrate at expiry, before handing control back to the dispatcher.
+        # This timer bounds the inbox wait, not the blocking gRPC read.
+        if owner is not None:
+            owner.on_silent_disconnect()
+        raise
 
 
 class _SettlementTrackingStub:
@@ -1070,8 +1093,11 @@ class TaskHubGrpcWorker:
                 def stream_reader(response_stream: Any, inbox: queue.Queue[Any],
                                   owner: _WorkItemStreamRecovery | None) -> None:
                     try:
-                        for work_item in response_stream:
-                            if owner is not None and owner.requested.is_set():
+                        items = iter(response_stream)
+                        while owner is None or not owner.stop_reading.is_set():
+                            try:
+                                work_item = next(items)
+                            except StopIteration:
                                 break
                             inbox.put(work_item)
                         inbox.put(_STREAM_CLOSED_SENTINEL)
@@ -1085,22 +1111,19 @@ class TaskHubGrpcWorker:
                 queue_timeout = (
                     self._resiliency_options.silent_disconnect_timeout_seconds or None
                 )
+                receive = partial(_receive_work_item, work_item_queue, queue_timeout, recovery)
                 stream_outcome = None
                 while not self._shutdown.is_set():
                     try:
-                        work_item = await asyncio.wait_for(
-                            loop.run_in_executor(None, work_item_queue.get),
-                            timeout=queue_timeout,
-                        )
-                    except TimeoutError:
-                        work_item = None
+                        work_item = await loop.run_in_executor(None, receive)
+                    except queue.Empty:
                         stream_outcome = self._classify_stream_outcome(
                             saw_message=saw_message,
                             timed_out=True,
                         )
                         break
 
-                    if recovery is not None and recovery.requested.is_set():
+                    if recovery is not None and recovery.stop_reading.is_set():
                         # Prefetched but undispatched deliveries remain with the
                         # scheduler. Do not start new handlers while draining.
                         break
@@ -1171,9 +1194,14 @@ class TaskHubGrpcWorker:
                         self._logger.warning(f"Error in work item stream: {e}")
                         raise
 
-                if recovery is not None and recovery.requested.is_set() and not self._shutdown.is_set():
+                if self._shutdown.is_set():
+                    break
+                if recovery is not None and recovery.draining:
                     self._logger.warning("Draining the work-item stream after an unconfirmed settlement")
-                    if not await asyncio.to_thread(recovery.drain):
+                    drained = await asyncio.to_thread(recovery.drain)
+                    if self._shutdown.is_set():
+                        break
+                    if not drained:
                         self._logger.warning("Work-item stream drain timed out; running work may be redelivered")
                     invalidate_connection()
                     delay = get_reconnect_delay_seconds(recovery.reconnect_attempt)
