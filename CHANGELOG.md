@@ -42,6 +42,8 @@ non-Task first yield scheduled its work and then failed later with an
 
 FIXED
 
+- The in-memory test backend now defers non-owner entity calls and signals
+until a lock is released. Entity storage cleanup no longer releases live locks.
 - gRPC workers can opt into stream recovery for unconfirmed activity, entity,
 and orchestration outcomes on backends that release deliveries on disconnect.
 See [worker stream recovery](docs/supported-patterns.md#grpc-worker-stream-recovery).
