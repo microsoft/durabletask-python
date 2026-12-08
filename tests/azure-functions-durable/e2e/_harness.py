@@ -195,10 +195,11 @@ class OtelCollector:
                 continue
             payload = json.loads(line)
             for resource_spans in payload.get("resourceSpans", []):
+                resource = resource_spans.get("resource", {})
                 for scope_spans in resource_spans.get("scopeSpans", []):
                     scope_name = scope_spans.get("scope", {}).get("name", "")
                     for span in scope_spans.get("spans", []):
-                        spans.append({**span, "scopeName": scope_name})
+                        spans.append({**span, "scopeName": scope_name, "resource": resource})
         return spans
 
     def get_logs(self) -> str:

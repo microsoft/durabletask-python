@@ -30,6 +30,9 @@ reconnect when a completion or abandonment cannot be confirmed, so work is not
 left assigned to an otherwise healthy stream. Older workers keep their previous
 behavior during rollout. Running activities can overlap redelivery after the
 drain timeout. See [worker stream recovery](../docs/supported-patterns.md#grpc-worker-stream-recovery).
+- With the corresponding core `durabletask` SDK update, Azure Managed spans use
+the `Microsoft.DurableTask` OpenTelemetry instrumentation scope. Update queries,
+dashboards, and collector filters that match the previous `durabletask` scope.
 - With the corresponding core SDK update, activity and sub-orchestration
 `retry_timeout` decisions use replay-safe orchestration time rather than
 wall-clock time. See the [core upgrade guidance](../CHANGELOG.md#unreleased)
