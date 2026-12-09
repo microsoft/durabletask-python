@@ -117,9 +117,7 @@ class _Cookies:
                 except UnicodeDecodeError:
                     continue
             if isinstance(value, str):
-                    own.update(
-                        pair.partition("=")[0].strip() for pair in value.split(";")
-                    )
+                own.update(pair.partition("=")[0].strip() for pair in value.split(";"))
         rest = [pair for pair in cookie.split("; ") if pair.partition("=")[0] not in own]
         return [*(metadata or ()), (_COOKIE, "; ".join(rest))] if rest else metadata
 
