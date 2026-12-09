@@ -62,6 +62,20 @@ def test_capped_backoff_does_not_overflow(coefficient: float, attempt: int, cap:
     assert _delay_at_attempt(policy, attempt) == cap
 
 
+@pytest.mark.parametrize("cap", [None, timedelta(seconds=30)], ids=["default", "explicit"])
+def test_unconvertible_coefficient_keeps_first_interval_then_caps(cap: timedelta | None) -> None:
+    kwargs: dict[str, Any] = {} if cap is None else {"max_retry_interval": cap}
+    policy = task.RetryPolicy(
+        first_retry_interval=timedelta(seconds=1),
+        max_number_of_attempts=5,
+        backoff_coefficient=10 ** 400,
+        **kwargs,
+    )
+
+    assert _delay_at_attempt(policy, 1) == timedelta(seconds=1)
+    assert _delay_at_attempt(policy, 2) == policy.max_retry_interval
+
+
 def test_explicit_none_replays_recorded_uncapped_split_retry_timers() -> None:
     """Histories recorded with the previous uncapped default replay unchanged with ``None``."""
     hour = timedelta(hours=1)

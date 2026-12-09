@@ -53,9 +53,10 @@ uncapped delays.
 > default) are split into multiple timers. When the capped delay needs fewer
 > parts than were recorded, the retry runs early after its last part fires, or
 > replay fails with `NonDeterminismError` if an extra part was already recorded.
-> `DurableTaskSchedulerWorker` does not split timers. Drain affected instances on
-> the previous SDK, or set `max_retry_interval=None` on those policies before
-> upgrading.
+> `DurableTaskSchedulerWorker` does not split timers. Orchestration code that
+> branches on `RetryPolicy.max_retry_interval` also sees the new value during
+> replay, on any worker. Drain affected instances on the previous SDK, or set
+> `max_retry_interval=None` on those policies before upgrading.
 
 FIXED
 

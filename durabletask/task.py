@@ -879,8 +879,11 @@ class RetryableTask(CompletableTask[T]):
             backoff_coefficient = self._retry_policy.backoff_coefficient
 
         first_retry_seconds = self._retry_policy.first_retry_interval.total_seconds()
+        exponent = self._attempt_count - 1
         try:
-            next_delay_f = math.pow(backoff_coefficient, self._attempt_count - 1) * first_retry_seconds
+            # math.pow converts its arguments, so avoid converting the coefficient when it is unused.
+            multiplier = 1.0 if exponent == 0 else math.pow(backoff_coefficient, exponent)
+            next_delay_f = multiplier * first_retry_seconds
         except OverflowError:
             # The uncapped delay is unrepresentable; let max_retry_interval bound it.
             next_delay_f = math.inf if first_retry_seconds > 0 else 0.0
