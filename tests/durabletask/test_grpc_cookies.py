@@ -229,6 +229,25 @@ def test_caller_cookie_wins_by_name_and_the_jar_adds_the_others(server_factory):
     assert servicer.seen["Hello"] == [None, "ARRAffinity=pinned; other=1"]
 
 
+def test_ascii_byte_caller_cookie_wins_by_name():
+    interceptor = CookieInterceptor("127.0.0.1:1234", secure=False)
+    method = "/TaskHubSidecarService/Hello"
+    interceptor._cookies.learn(  # pyright: ignore[reportPrivateUsage]
+        method,
+        [
+            ("set-cookie", "ARRAffinity=node-a; Path=/"),
+            ("set-cookie", "other=1; Path=/"),
+        ],
+    )
+    caller_metadata = (("cookie", b"ARRAffinity=pinned"),)
+
+    prepared = interceptor._cookies.prepare(  # pyright: ignore[reportPrivateUsage]
+        method, caller_metadata
+    )
+
+    assert prepared == [*caller_metadata, ("cookie", "other=1")]
+
+
 def test_a_call_with_its_own_cookie_still_teaches_the_jar(server_factory):
     address, servicer = server_factory(["ARRAffinity=node-a; Path=/"])
     stub_channel = _channel(address, CookieInterceptor(address, secure=False))

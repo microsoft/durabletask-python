@@ -107,12 +107,19 @@ class _Cookies:
             return metadata
 
         # A cookie the caller sets itself wins over the jar's cookie of the same name.
-        own = {
-            pair.partition("=")[0].strip()
-            for key, value in metadata or ()
-            if key.lower() == _COOKIE and isinstance(value, str)
-            for pair in value.split(";")
-        }
+        own: set[str] = set()
+        for key, value in metadata or ():
+            if key.lower() != _COOKIE:
+                continue
+            if isinstance(value, bytes):
+                try:
+                    value = value.decode("ascii")
+                except UnicodeDecodeError:
+                    continue
+            if isinstance(value, str):
+                    own.update(
+                        pair.partition("=")[0].strip() for pair in value.split(";")
+                    )
         rest = [pair for pair in cookie.split("; ") if pair.partition("=")[0] not in own]
         return [*(metadata or ()), (_COOKIE, "; ".join(rest))] if rest else metadata
 
