@@ -6,23 +6,30 @@ from concurrent import futures
 from unittest.mock import MagicMock
 
 import grpc
+import grpc.aio
 import pytest
 from google.protobuf import empty_pb2
 
+from durabletask.client import AsyncTaskHubGrpcClient, TaskHubGrpcClient
 from durabletask.internal import orchestrator_service_pb2 as pb
 from durabletask.internal import orchestrator_service_pb2_grpc as stubs
-from durabletask.grpc_options import GrpcChannelOptions
-from durabletask.internal.grpc_cookies import WorkerCookieInterceptor, create_cookie_interceptor
+from durabletask.grpc_options import GrpcChannelOptions, GrpcClientResiliencyOptions
+from durabletask.internal.grpc_cookies import (
+    CookieInterceptor,
+    create_async_cookie_interceptors,
+    create_cookie_interceptor,
+)
 from durabletask.worker import TaskHubGrpcWorker
 
 SET_COOKIE = "set-cookie"
 
 
 class RecordingServicer(stubs.TaskHubSidecarServiceServicer):
-    """Sets a cookie on Hello and records the cookie each call arrives with."""
+    """Sets cookies on Hello, GetInstance and the work stream, and records the cookie each call arrives with."""
 
     def __init__(self, hello_cookies: list[str]):
         self.hello_cookies = hello_cookies
+        self.stream_cookies: list[str] = []
         self.seen: dict[str, list[str | None]] = {}
         self.completed = threading.Event()
         self.stop_stream = threading.Event()
@@ -38,11 +45,18 @@ class RecordingServicer(stubs.TaskHubSidecarServiceServicer):
         context.send_initial_metadata([(SET_COOKIE, c) for c in self.hello_cookies])
         return empty_pb2.Empty()
 
+    def GetInstance(self, request, context):
+        self._record("GetInstance", context)
+        context.send_initial_metadata([(SET_COOKIE, c) for c in self.hello_cookies])
+        return pb.GetInstanceResponse(exists=False)
+
     def GetWorkItems(self, request, context):
         self._record("GetWorkItems", context)
         if self.abort_stream:
             context.set_trailing_metadata([(SET_COOKIE, "ARRAffinity=node-b; Path=/")])
             context.abort(grpc.StatusCode.UNAVAILABLE, "boom")
+        if self.stream_cookies:
+            context.send_initial_metadata([(SET_COOKIE, c) for c in self.stream_cookies])
         yield pb.WorkItem(
             activityRequest=pb.ActivityRequest(
                 name="say_hello",
@@ -65,6 +79,11 @@ class RecordingServicer(stubs.TaskHubSidecarServiceServicer):
         self._record("Abandon", context)
         return pb.AbandonActivityTaskResponse()
 
+    def StreamInstanceHistory(self, request, context):
+        self._record("StreamInstanceHistory", context)
+        context.send_initial_metadata([(SET_COOKIE, c) for c in self.stream_cookies])
+        yield pb.HistoryChunk()
+
 
 @pytest.fixture
 def server_factory():
@@ -85,12 +104,16 @@ def server_factory():
         server.stop(grace=None)
 
 
-def _channel(address: str, interceptor: WorkerCookieInterceptor) -> grpc.Channel:
+def _channel(address: str, interceptor: CookieInterceptor) -> grpc.Channel:
     return grpc.intercept_channel(grpc.insecure_channel(address), interceptor)
 
 
-def test_worker_replays_hello_cookie_on_stream_and_completion(server_factory):
-    address, servicer = server_factory(["ARRAffinity=node-a; Path=/; HttpOnly"])
+def _aio_channel(address: str) -> grpc.aio.Channel:
+    return grpc.aio.insecure_channel(
+        address, interceptors=create_async_cookie_interceptors(address, False, None))
+
+
+def _run_worker_until_completed(address: str, servicer: RecordingServicer) -> None:
     worker = TaskHubGrpcWorker(host_address=address)
 
     def say_hello(ctx, _):
@@ -105,14 +128,29 @@ def test_worker_replays_hello_cookie_on_stream_and_completion(server_factory):
         servicer.stop_stream.set()
         worker.stop()
 
+
+def test_worker_replays_hello_cookie_on_stream_and_completion(server_factory):
+    address, servicer = server_factory(["ARRAffinity=node-a; Path=/; HttpOnly"])
+
+    _run_worker_until_completed(address, servicer)
+
     assert servicer.seen["Hello"] == [None]
     assert servicer.seen["GetWorkItems"] == ["ARRAffinity=node-a"]
     assert servicer.seen["CompleteActivityTask"] == ["ARRAffinity=node-a"]
 
 
+def test_worker_replays_a_cookie_that_only_the_work_stream_set(server_factory):
+    address, servicer = server_factory([])
+    servicer.stream_cookies = ["ARRAffinity=node-s; Path=/"]
+
+    _run_worker_until_completed(address, servicer)
+
+    assert servicer.seen["CompleteActivityTask"] == ["ARRAffinity=node-s"]
+
+
 def test_cookie_survives_a_new_channel(server_factory):
     address, servicer = server_factory(["ARRAffinity=node-a; Path=/"])
-    interceptor = WorkerCookieInterceptor(address, secure=False)
+    interceptor = CookieInterceptor(address, secure=False)
 
     first = _channel(address, interceptor)
     stubs.TaskHubSidecarServiceStub(first).Hello(empty_pb2.Empty())
@@ -129,7 +167,7 @@ def test_cookie_set_on_a_failed_call_is_learned(server_factory):
     address, servicer = server_factory([])
 
     servicer.fail_completions = True
-    stub_channel = _channel(address, WorkerCookieInterceptor(address, secure=False))
+    stub_channel = _channel(address, CookieInterceptor(address, secure=False))
     stub = stubs.TaskHubSidecarServiceStub(stub_channel)
 
     with pytest.raises(grpc.RpcError):
@@ -142,7 +180,7 @@ def test_cookie_set_on_a_failed_call_is_learned(server_factory):
 
 def test_later_delete_in_the_same_response_wins(server_factory):
     address, servicer = server_factory(["ARRAffinity=node-a; Path=/", "ARRAffinity=; Path=/; Max-Age=0"])
-    stub_channel = _channel(address, WorkerCookieInterceptor(address, secure=False))
+    stub_channel = _channel(address, CookieInterceptor(address, secure=False))
     stub = stubs.TaskHubSidecarServiceStub(stub_channel)
 
     stub.Hello(empty_pb2.Empty())
@@ -154,7 +192,7 @@ def test_later_delete_in_the_same_response_wins(server_factory):
 
 def test_expired_cookie_is_removed(server_factory):
     address, servicer = server_factory(["ARRAffinity=node-a; Path=/"])
-    stub_channel = _channel(address, WorkerCookieInterceptor(address, secure=False))
+    stub_channel = _channel(address, CookieInterceptor(address, secure=False))
     stub = stubs.TaskHubSidecarServiceStub(stub_channel)
 
     stub.Hello(empty_pb2.Empty())
@@ -168,7 +206,7 @@ def test_expired_cookie_is_removed(server_factory):
 
 def test_secure_cookie_is_not_sent_over_plaintext(server_factory):
     address, servicer = server_factory(["ARRAffinity=node-a; Path=/; Secure"])
-    stub_channel = _channel(address, WorkerCookieInterceptor(address, secure=False))
+    stub_channel = _channel(address, CookieInterceptor(address, secure=False))
     stub = stubs.TaskHubSidecarServiceStub(stub_channel)
 
     stub.Hello(empty_pb2.Empty())
@@ -180,7 +218,7 @@ def test_secure_cookie_is_not_sent_over_plaintext(server_factory):
 
 def test_caller_cookie_metadata_wins(server_factory):
     address, servicer = server_factory(["ARRAffinity=node-a; Path=/"])
-    stub_channel = _channel(address, WorkerCookieInterceptor(address, secure=False))
+    stub_channel = _channel(address, CookieInterceptor(address, secure=False))
     stub = stubs.TaskHubSidecarServiceStub(stub_channel)
 
     stub.Hello(empty_pb2.Empty())
@@ -192,7 +230,7 @@ def test_caller_cookie_metadata_wins(server_factory):
 
 def test_call_with_caller_cookie_does_not_change_the_jar(server_factory):
     address, servicer = server_factory(["ARRAffinity=node-a; Path=/"])
-    stub_channel = _channel(address, WorkerCookieInterceptor(address, secure=False))
+    stub_channel = _channel(address, CookieInterceptor(address, secure=False))
     stub = stubs.TaskHubSidecarServiceStub(stub_channel)
 
     stub.Hello(empty_pb2.Empty())
@@ -204,15 +242,32 @@ def test_call_with_caller_cookie_does_not_change_the_jar(server_factory):
     assert servicer.seen["Hello"] == [None, "custom=1", "ARRAffinity=node-a"]
 
 
+def test_cookie_set_only_on_the_work_stream_is_learned(server_factory):
+    address, servicer = server_factory([])
+    servicer.stream_cookies = ["ARRAffinity=node-s; Path=/"]
+    stub_channel = _channel(address, CookieInterceptor(address, secure=False))
+    stub = stubs.TaskHubSidecarServiceStub(stub_channel)
+
+    stream = stub.GetWorkItems(pb.GetWorkItemsRequest())
+    next(stream)
+    stub.AbandonTaskActivityWorkItem(pb.AbandonActivityTaskRequest())
+    stream.cancel()
+    stub_channel.close()
+
+    assert servicer.seen["GetWorkItems"] == [None]
+    assert servicer.seen["Abandon"] == ["ARRAffinity=node-s"]
+
+
 def test_stream_that_aborts_does_not_block_the_channel(server_factory):
     address, servicer = server_factory([])
     servicer.abort_stream = True
-    stub_channel = _channel(address, WorkerCookieInterceptor(address, secure=False))
+    stub_channel = _channel(address, CookieInterceptor(address, secure=False))
     stub = stubs.TaskHubSidecarServiceStub(stub_channel)
 
     def read_stream() -> None:
         with pytest.raises(grpc.RpcError):
             list(stub.GetWorkItems(pb.GetWorkItemsRequest()))
+        stub.AbandonTaskActivityWorkItem(pb.AbandonActivityTaskRequest())
         stub_channel.close()
 
     reader = threading.Thread(target=read_stream, daemon=True)
@@ -220,6 +275,7 @@ def test_stream_that_aborts_does_not_block_the_channel(server_factory):
     reader.join(timeout=10)
 
     assert not reader.is_alive()
+    assert servicer.seen["Abandon"] == ["ARRAffinity=node-b"]
 
 
 @pytest.mark.parametrize("target, options, expected", [
@@ -238,7 +294,7 @@ def test_cookie_authority_follows_the_dial_target(target, options, expected):
         assert interceptor is None
     else:
         assert interceptor is not None
-        assert interceptor._base_url == f"https://{expected}"  # pyright: ignore[reportPrivateUsage]
+        assert interceptor._cookies._base_url == f"https://{expected}"  # pyright: ignore[reportPrivateUsage]
 
 
 def test_workers_do_not_share_a_cookie_jar(server_factory):
@@ -251,7 +307,92 @@ def test_workers_do_not_share_a_cookie_jar(server_factory):
 
 def test_caller_provided_channel_gets_no_cookie_jar():
     worker = TaskHubGrpcWorker(channel=MagicMock())
+    client = TaskHubGrpcClient(channel=MagicMock())
 
-    assert not any(
-        isinstance(i, WorkerCookieInterceptor)
-        for i in worker._channel_interceptors)  # pyright: ignore[reportPrivateUsage]
+    for interceptors in (worker._channel_interceptors, client._channel_interceptors):  # pyright: ignore[reportPrivateUsage]
+        assert not any(isinstance(i, CookieInterceptor) for i in interceptors)
+
+
+def test_client_replays_the_cookie_it_learned(server_factory):
+    address, servicer = server_factory(["ARRAffinity=node-a; Path=/"])
+
+    with TaskHubGrpcClient(host_address=address) as client:
+        client.get_orchestration_state("instance")
+        client.get_orchestration_state("instance")
+
+    assert servicer.seen["GetInstance"] == [None, "ARRAffinity=node-a"]
+
+
+def test_client_cookie_survives_a_channel_recreation(server_factory):
+    address, servicer = server_factory(["ARRAffinity=node-a; Path=/"])
+    client = TaskHubGrpcClient(
+        host_address=address,
+        resiliency_options=GrpcClientResiliencyOptions(min_recreate_interval_seconds=0))
+
+    client.get_orchestration_state("instance")
+    client._maybe_recreate_channel()  # pyright: ignore[reportPrivateUsage]
+    client.get_orchestration_state("instance")
+    client.close()
+
+    assert servicer.seen["GetInstance"] == [None, "ARRAffinity=node-a"]
+
+
+async def test_async_client_replays_the_cookie_it_learned(server_factory):
+    address, servicer = server_factory(["ARRAffinity=node-a; Path=/"])
+
+    async with AsyncTaskHubGrpcClient(host_address=address) as client:
+        await client.get_orchestration_state("instance")
+        await client.get_orchestration_state("instance")
+
+    assert servicer.seen["GetInstance"] == [None, "ARRAffinity=node-a"]
+
+
+def test_client_learns_a_cookie_from_the_history_stream(server_factory):
+    address, servicer = server_factory([])
+    servicer.stream_cookies = ["ARRAffinity=node-s; Path=/"]
+
+    with TaskHubGrpcClient(host_address=address) as client:
+        client.get_orchestration_history("instance")
+        client.get_orchestration_state("instance")
+
+    assert servicer.seen["GetInstance"] == ["ARRAffinity=node-s"]
+
+
+async def test_async_client_learns_a_cookie_from_the_history_stream(server_factory):
+    address, servicer = server_factory([])
+    servicer.stream_cookies = ["ARRAffinity=node-s; Path=/"]
+
+    async with AsyncTaskHubGrpcClient(host_address=address) as client:
+        await client.get_orchestration_history("instance")
+        await client.get_orchestration_state("instance")
+
+    assert servicer.seen["GetInstance"] == ["ARRAffinity=node-s"]
+
+
+async def test_async_cookie_set_on_a_failed_call_is_learned(server_factory):
+    address, servicer = server_factory([])
+    servicer.fail_completions = True
+    channel = _aio_channel(address)
+    stub = stubs.TaskHubSidecarServiceStub(channel)
+
+    with pytest.raises(grpc.aio.AioRpcError):
+        await stub.CompleteActivityTask(pb.ActivityResponse())
+    await stub.AbandonTaskActivityWorkItem(pb.AbandonActivityTaskRequest())
+    await channel.close()
+
+    assert servicer.seen["Abandon"] == ["ARRAffinity=node-b"]
+
+
+async def test_async_cookie_set_on_a_stream_is_learned_when_it_ends(server_factory):
+    address, servicer = server_factory([])
+    servicer.stream_cookies = ["ARRAffinity=node-s; Path=/"]
+    servicer.stop_stream.set()
+    channel = _aio_channel(address)
+    stub = stubs.TaskHubSidecarServiceStub(channel)
+
+    async for _ in stub.GetWorkItems(pb.GetWorkItemsRequest()):
+        pass
+    await stub.AbandonTaskActivityWorkItem(pb.AbandonActivityTaskRequest())
+    await channel.close()
+
+    assert servicer.seen["Abandon"] == ["ARRAffinity=node-s"]
