@@ -3,10 +3,13 @@
 
 import json
 import os
+import pytest
 from durabletask import client, entities, task
 
 from durabletask.azuremanaged.client import DurableTaskSchedulerClient
 from durabletask.azuremanaged.worker import DurableTaskSchedulerWorker
+
+pytestmark = pytest.mark.dts
 
 # Read the environment variables
 taskhub_name = os.getenv("TASKHUB", "default")
