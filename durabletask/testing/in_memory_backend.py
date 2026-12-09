@@ -58,6 +58,7 @@ class OrchestrationInstance:
     dispatched_events: list[pb.HistoryEvent] = field(default_factory=_new_history_event_list)
     completion_token: int = 0
     tags: dict[str, str] | None = None
+    execution_identity: object = field(default_factory=object)
 
 
 @dataclass
@@ -71,25 +72,37 @@ class ActivityWorkItem:
     version: str | None = None
 
 
+@dataclass(eq=False)
+class PendingLockRequest:
+    """An orchestration lock request shared by the entity queues in its lock set."""
+    critical_section_id: str
+    parent_instance_id: str
+    parent_execution_identity: object
+    lock_set: list[str]
+
+
+def _new_entity_work_list() -> list[pb.HistoryEvent | PendingLockRequest]:
+    return []
+
+
 @dataclass
 class EntityState:
     """Internal entity state stored by the in-memory backend."""
     instance_id: str
     serialized_state: str | None = None
     last_modified_at: datetime = field(default_factory=lambda: datetime.now(UTC))
-    locked_by: str | None = None
-    critical_section_id: str | None = None
-    pending_operations: list[pb.HistoryEvent] = field(default_factory=_new_history_event_list)
+    lock: PendingLockRequest | None = None
+    pending_work: list[pb.HistoryEvent | PendingLockRequest] = field(default_factory=_new_entity_work_list)
     dispatched_operations: list[pb.HistoryEvent] = field(default_factory=_new_history_event_list)
     completion_token: int = 0
 
+    @property
+    def locked_by(self) -> str | None:
+        return self.lock.parent_instance_id if self.lock else None
 
-@dataclass
-class PendingLockRequest:
-    """Pending lock request from an orchestration."""
-    critical_section_id: str
-    parent_instance_id: str
-    lock_set: list[str]
+    @property
+    def backlog_size(self) -> int:
+        return sum(isinstance(item, pb.HistoryEvent) for item in self.pending_work)
 
 
 @dataclass
@@ -230,8 +243,8 @@ class InMemoryOrchestrationBackend(stubs.TaskHubSidecarServiceServicer):
         instance_id = request.instanceId if request.instanceId else uuid.uuid4().hex
 
         with self._lock:
-            if instance_id in self._instances:
-                existing = self._instances[instance_id]
+            existing = self._instances.get(instance_id)
+            if existing is not None:
                 policy = request.orchestrationIdReusePolicy
                 replaceable = list(policy.replaceableStatus) if policy else []
 
@@ -290,6 +303,8 @@ class InMemoryOrchestrationBackend(stubs.TaskHubSidecarServiceServicer):
 
             self._instances[instance_id] = instance
             self._enqueue_orchestration(instance_id)
+            if existing is not None:
+                self._try_grant_pending_locks()
 
             self._logger.info(f"Created orchestration instance '{instance_id}' for '{request.name}'")
 
@@ -684,7 +699,7 @@ class InMemoryOrchestrationBackend(stubs.TaskHubSidecarServiceServicer):
                             self._entity_queue_set.discard(entity_id)
                             entity = self._entities.get(entity_id)
 
-                            if entity and entity.pending_operations:
+                            if entity and entity.pending_work:
                                 # Skip if entity name doesn't match filters
                                 if entity_filter is not None:
                                     try:
@@ -705,23 +720,9 @@ class InMemoryOrchestrationBackend(stubs.TaskHubSidecarServiceServicer):
                                 if entity_id in self._entity_in_flight:
                                     continue
 
-                                operations: list[pb.HistoryEvent]
-                                if entity.locked_by is None:
-                                    operations = entity.pending_operations
-                                    entity.pending_operations = []
-                                else:
-                                    operations = []
-                                    deferred: list[pb.HistoryEvent] = []
-                                    for operation in entity.pending_operations:
-                                        if (operation.HasField("entityOperationCalled")
-                                                and operation.entityOperationCalled.parentInstanceId.value == entity.locked_by):
-                                            operations.append(operation)
-                                        else:
-                                            deferred.append(operation)
-                                    if not operations:
-                                        continue
-                                    entity.pending_operations = deferred
-
+                                operations = self._take_entity_operations(entity)
+                                if not operations:
+                                    continue
                                 self._entity_in_flight.add(entity_id)
                                 entity.dispatched_operations = operations
 
@@ -833,6 +834,7 @@ class InMemoryOrchestrationBackend(stubs.TaskHubSidecarServiceServicer):
                 # executionCompleted is the very last event when the
                 # orchestration reaches a terminal state.
                 if self._is_terminal_status(instance.status):
+                    self._try_grant_pending_locks()
                     instance.history.append(
                         helpers.new_execution_completed_event(
                             instance.status,
@@ -995,7 +997,7 @@ class InMemoryOrchestrationBackend(stubs.TaskHubSidecarServiceServicer):
                         "Error processing entity side-effect action")
 
             # If the entity has more pending operations, re-enqueue
-            if entity.pending_operations:
+            if entity.pending_work:
                 self._enqueue_entity(entity.instance_id)
 
             self._try_grant_pending_locks()
@@ -1010,14 +1012,6 @@ class InMemoryOrchestrationBackend(stubs.TaskHubSidecarServiceServicer):
         )
         with self._lock:
             entity_id = request.instanceId
-            entity = self._entities.get(entity_id)
-            if not entity:
-                entity = EntityState(
-                    instance_id=entity_id,
-                    completion_token=self._next_completion_token,
-                )
-                self._next_completion_token += 1
-                self._entities[entity_id] = entity
 
             # Create a signaled operation event
             event = pb.HistoryEvent(
@@ -1031,10 +1025,10 @@ class InMemoryOrchestrationBackend(stubs.TaskHubSidecarServiceServicer):
                 )
             )
             if scheduled_time is not None and scheduled_time > datetime.now(UTC):
+                self._get_or_create_entity(entity_id)
                 self._schedule_delayed_entity_operation(entity_id, event, scheduled_time)
             else:
-                entity.pending_operations.append(event)
-                self._enqueue_entity(entity_id)
+                self._queue_entity_operation(entity_id, event)
 
         self._logger.info(f"Signaled entity '{entity_id}' operation '{request.name}'")
         return pb.SignalEntityResponse()
@@ -1052,7 +1046,7 @@ class InMemoryOrchestrationBackend(stubs.TaskHubSidecarServiceServicer):
             metadata = pb.EntityMetadata(
                 instanceId=entity.instance_id,
                 lastModifiedTime=last_modified_ts,
-                backlogQueueSize=len(entity.pending_operations),
+                backlogQueueSize=entity.backlog_size,
                 lockedBy=wrappers_pb2.StringValue(value=entity.locked_by) if entity.locked_by else None,
                 serializedState=wrappers_pb2.StringValue(
                     value=entity.serialized_state) if request.includeState and entity.serialized_state else None,
@@ -1150,7 +1144,7 @@ class InMemoryOrchestrationBackend(stubs.TaskHubSidecarServiceServicer):
                 if query.HasField("lastModifiedTo") and entity.last_modified_at >= query.lastModifiedTo.ToDatetime(UTC):
                     continue
                 # Filter transient (entities with pending operations)
-                if not query.includeTransient and entity.pending_operations:
+                if not query.includeTransient and entity.backlog_size:
                     continue
                 matching.append(entity)
 
@@ -1169,7 +1163,7 @@ class InMemoryOrchestrationBackend(stubs.TaskHubSidecarServiceServicer):
                 metadata = pb.EntityMetadata(
                     instanceId=ent.instance_id,
                     lastModifiedTime=last_modified_ts,
-                    backlogQueueSize=len(ent.pending_operations),
+                    backlogQueueSize=ent.backlog_size,
                     lockedBy=wrappers_pb2.StringValue(value=ent.locked_by) if ent.locked_by else None,
                     serializedState=wrappers_pb2.StringValue(
                         value=ent.serialized_state
@@ -1196,7 +1190,7 @@ class InMemoryOrchestrationBackend(stubs.TaskHubSidecarServiceServicer):
         with self._lock:
             if request.releaseOrphanedLocks:
                 for ent in self._entities.values():
-                    if ent.locked_by is not None and not self._is_active_lock_owner(ent.locked_by):
+                    if ent.lock is not None and not self._is_active_lock_owner(ent.lock):
                         self._release_entity_lock(ent)
                         locks_released += 1
                 self._try_grant_pending_locks()
@@ -1204,8 +1198,8 @@ class InMemoryOrchestrationBackend(stubs.TaskHubSidecarServiceServicer):
             if request.removeEmptyEntities:
                 to_remove = [
                     eid for eid, ent in self._entities.items()
-                    if ent.serialized_state is None and not ent.pending_operations
-                    and ent.locked_by is None and eid not in self._entity_in_flight
+                    if ent.serialized_state is None and not ent.pending_work
+                    and ent.lock is None and eid not in self._entity_in_flight
                 ]
                 for eid in to_remove:
                     del self._entities[eid]
@@ -1295,7 +1289,7 @@ class InMemoryOrchestrationBackend(stubs.TaskHubSidecarServiceServicer):
             for entity in self._entities.values():
                 if str(entity.completion_token) == request.completionToken:
                     # Restore dispatched operations back to pending.
-                    entity.pending_operations = list(entity.dispatched_operations) + list(entity.pending_operations)
+                    entity.pending_work[:0] = entity.dispatched_operations
                     entity.dispatched_operations.clear()
                     self._entity_in_flight.discard(entity.instance_id)
                     self._enqueue_entity(entity.instance_id)
@@ -1516,6 +1510,7 @@ class InMemoryOrchestrationBackend(stubs.TaskHubSidecarServiceServicer):
 
             # Reset instance state
             instance.history.clear()
+            instance.execution_identity = object()
             instance.input = new_input
             instance.version = new_version
             instance.output = None
@@ -1542,6 +1537,7 @@ class InMemoryOrchestrationBackend(stubs.TaskHubSidecarServiceServicer):
             instance.pending_events.extend(new_arrivals)
 
             self._enqueue_orchestration(instance.instance_id)
+            self._try_grant_pending_locks()
 
     @staticmethod
     def _clone_history_event(event: pb.HistoryEvent) -> pb.HistoryEvent:
@@ -1783,11 +1779,11 @@ class InMemoryOrchestrationBackend(stubs.TaskHubSidecarServiceServicer):
                 instance.status = pb.ORCHESTRATION_STATUS_RUNNING
 
             if parent_id:
-                lock_set = list(lock_req.lockSet)
                 pending = PendingLockRequest(
                     critical_section_id=lock_req.criticalSectionId,
                     parent_instance_id=parent_id,
-                    lock_set=lock_set,
+                    parent_execution_identity=instance.execution_identity,
+                    lock_set=list(dict.fromkeys(lock_req.lockSet)),
                 )
                 self._try_grant_lock(pending)
 
@@ -1803,30 +1799,59 @@ class InMemoryOrchestrationBackend(stubs.TaskHubSidecarServiceServicer):
             )
             instance.history.append(history_event)
 
-            if target_id:
-                entity = self._entities.get(target_id)
-                if (entity and entity.locked_by == unlock.parentInstanceId.value
-                        and entity.critical_section_id == unlock.criticalSectionId):
-                    self._release_entity_lock(entity)
+            def matches(lock: PendingLockRequest) -> bool:
+                return (lock.parent_instance_id == unlock.parentInstanceId.value
+                        and lock.parent_execution_identity is instance.execution_identity
+                        and lock.critical_section_id == unlock.criticalSectionId)
 
-            # Try to grant any pending lock requests
+            for pending in self._pending_lock_requests[:]:
+                if matches(pending):
+                    self._pending_lock_requests.remove(pending)
+                    self._remove_lock_markers(pending)
+
+            entity = self._entities.get(target_id) if target_id else None
+            if entity and entity.lock and matches(entity.lock):
+                self._release_entity_lock(entity)
+
             self._try_grant_pending_locks()
 
+    def _take_entity_operations(self, entity: EntityState) -> list[pb.HistoryEvent]:
+        operations: list[pb.HistoryEvent] = []
+        deferred: list[pb.HistoryEvent | PendingLockRequest] = []
+        lock = entity.lock
+        before_lock_request = True
+        owner_is_active = lock is not None and self._is_active_lock_owner(lock)
+        # Unlocked entities process only the prefix before the next request;
+        # a current owner's calls can bypass both markers and deferred work.
+        for item in entity.pending_work:
+            if isinstance(item, PendingLockRequest):
+                before_lock_request = False
+                deferred.append(item)
+            elif ((lock is None and before_lock_request)
+                    or (owner_is_active and item.HasField("entityOperationCalled")
+                        and item.entityOperationCalled.parentInstanceId.value == entity.locked_by)):
+                operations.append(item)
+            else:
+                deferred.append(item)
+        entity.pending_work = deferred
+        return operations
+
     def _release_entity_lock(self, entity: EntityState):
-        entity.locked_by = None
-        entity.critical_section_id = None
-        if entity.pending_operations:
+        entity.lock = None
+        if entity.pending_work:
             self._enqueue_entity(entity.instance_id)
 
-    def _is_active_lock_owner(self, instance_id: str) -> bool:
-        instance = self._instances.get(instance_id)
-        return instance is not None and not self._is_terminal_status(instance.status)
+    def _is_active_lock_owner(self, lock: PendingLockRequest) -> bool:
+        instance = self._instances.get(lock.parent_instance_id)
+        return (instance is not None and instance.execution_identity is lock.parent_execution_identity
+                and not self._is_terminal_status(instance.status))
 
     def _can_grant_lock(self, pending: PendingLockRequest) -> bool:
         """Checks if all entities in the lock set are available for locking."""
         for entity_id in pending.lock_set:
-            entity = self._entities.get(entity_id)
-            if entity_id in self._entity_in_flight or (entity and entity.locked_by is not None):
+            entity = self._entities[entity_id]
+            if (entity_id in self._entity_in_flight or entity.lock is not None
+                    or entity.pending_work[0] is not pending):
                 return False
         return True
 
@@ -1836,16 +1861,9 @@ class InMemoryOrchestrationBackend(stubs.TaskHubSidecarServiceServicer):
         Assumes lock availability has already been verified via _can_grant_lock.
         """
         for entity_id in pending.lock_set:
-            entity = self._entities.get(entity_id)
-            if not entity:
-                entity = EntityState(
-                    instance_id=entity_id,
-                    completion_token=self._next_completion_token,
-                )
-                self._next_completion_token += 1
-                self._entities[entity_id] = entity
-            entity.locked_by = pending.parent_instance_id
-            entity.critical_section_id = pending.critical_section_id
+            entity = self._entities[entity_id]
+            entity.pending_work.pop(0)
+            entity.lock = pending
 
         parent = self._instances.get(pending.parent_instance_id)
         if parent:
@@ -1860,8 +1878,16 @@ class InMemoryOrchestrationBackend(stubs.TaskHubSidecarServiceServicer):
             parent.last_updated_at = datetime.now(UTC)
             self._enqueue_orchestration(pending.parent_instance_id)
 
+    def _remove_lock_markers(self, pending: PendingLockRequest):
+        for entity_id in pending.lock_set:
+            entity = self._entities[entity_id]
+            entity.pending_work.remove(pending)
+            if entity.pending_work:
+                self._enqueue_entity(entity_id)
+
     def _try_grant_lock(self, pending: PendingLockRequest) -> bool:
-        """Tries to grant a lock request. Returns True if granted, False if queued."""
+        for entity_id in pending.lock_set:
+            self._get_or_create_entity(entity_id).pending_work.append(pending)
         if not self._can_grant_lock(pending):
             self._pending_lock_requests.append(pending)
             return False
@@ -1872,16 +1898,15 @@ class InMemoryOrchestrationBackend(stubs.TaskHubSidecarServiceServicer):
         """Attempts to grant any pending lock requests that can now be fulfilled."""
         still_pending: list[PendingLockRequest] = []
         for pending in self._pending_lock_requests:
-            if not self._is_active_lock_owner(pending.parent_instance_id):
-                continue
-            if self._can_grant_lock(pending):
+            if not self._is_active_lock_owner(pending):
+                self._remove_lock_markers(pending)
+            elif self._can_grant_lock(pending):
                 self._grant_lock(pending)
             else:
                 still_pending.append(pending)
         self._pending_lock_requests = still_pending
 
-    def _queue_entity_operation(self, entity_id: str, event: pb.HistoryEvent):
-        """Queues an operation event for an entity."""
+    def _get_or_create_entity(self, entity_id: str) -> EntityState:
         entity = self._entities.get(entity_id)
         if not entity:
             entity = EntityState(
@@ -1891,7 +1916,11 @@ class InMemoryOrchestrationBackend(stubs.TaskHubSidecarServiceServicer):
             self._next_completion_token += 1
             self._entities[entity_id] = entity
 
-        entity.pending_operations.append(event)
+        return entity
+
+    def _queue_entity_operation(self, entity_id: str, event: pb.HistoryEvent):
+        """Queues an operation event for an entity."""
+        self._get_or_create_entity(entity_id).pending_work.append(event)
         self._enqueue_entity(entity_id)
 
     def _signal_entity_internal(self, entity_id: str, operation: str,

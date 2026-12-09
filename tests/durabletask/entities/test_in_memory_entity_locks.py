@@ -27,8 +27,13 @@ def _dispatch(backend: InMemoryOrchestrationBackend) -> pb.WorkItem | None:
     return next(backend.GetWorkItems(pb.GetWorkItemsRequest(), context), None)
 
 
-def _start(backend: InMemoryOrchestrationBackend, instance_id: str) -> pb.WorkItem:
-    backend.StartInstance(pb.CreateInstanceRequest(instanceId=instance_id, name="test"), Mock())
+def _start(backend: InMemoryOrchestrationBackend, instance_id: str, *, replace: bool = False) -> pb.WorkItem:
+    backend.StartInstance(pb.CreateInstanceRequest(
+        instanceId=instance_id, name="test",
+        orchestrationIdReusePolicy=pb.OrchestrationIdReusePolicy(
+            replaceableStatus=[pb.ORCHESTRATION_STATUS_TERMINATED],
+        ) if replace else None,
+    ), Mock())
     item = _dispatch(backend)
     assert item is not None and item.orchestratorRequest.instanceId == instance_id
     return item
@@ -40,14 +45,30 @@ def _respond(backend: InMemoryOrchestrationBackend, item: pb.WorkItem, *actions:
     ), Mock())
 
 
-def _request_lock(backend: InMemoryOrchestrationBackend, instance_id: str):
-    _respond(backend, _start(backend, instance_id), pb.OrchestratorAction(
+def _lock_action(instance_id: str, action_id: int = 0) -> pb.OrchestratorAction:
+    return pb.OrchestratorAction(
+        id=action_id,
         sendEntityMessage=pb.SendEntityMessageAction(entityLockRequested=pb.EntityLockRequestedEvent(
             criticalSectionId=f"{instance_id}-section",
             parentInstanceId=helpers.get_string_value(instance_id),
             lockSet=[ENTITY_ID],
         )),
-    ))
+    )
+
+
+def _unlock_action(instance_id: str, action_id: int) -> pb.OrchestratorAction:
+    return pb.OrchestratorAction(
+        id=action_id,
+        sendEntityMessage=pb.SendEntityMessageAction(entityUnlockSent=pb.EntityUnlockSentEvent(
+            criticalSectionId=f"{instance_id}-section",
+            parentInstanceId=helpers.get_string_value(instance_id),
+            targetInstanceId=helpers.get_string_value(ENTITY_ID),
+        )),
+    )
+
+
+def _request_lock(backend: InMemoryOrchestrationBackend, instance_id: str):
+    _respond(backend, _start(backend, instance_id), _lock_action(instance_id))
 
 
 def _receive_grant(backend: InMemoryOrchestrationBackend, instance_id: str) -> pb.WorkItem:
@@ -81,14 +102,7 @@ def test_locked_entity_dispatches_only_owner_calls_until_unlock(backend: InMemor
     assert owner is not None and owner.orchestratorRequest.instanceId == "owner"
     assert _dispatch(backend) is None
 
-    _respond(backend, owner, pb.OrchestratorAction(
-        id=2,
-        sendEntityMessage=pb.SendEntityMessageAction(entityUnlockSent=pb.EntityUnlockSentEvent(
-            criticalSectionId="owner-section",
-            parentInstanceId=helpers.get_string_value("owner"),
-            targetInstanceId=helpers.get_string_value(ENTITY_ID),
-        )),
-    ))
+    _respond(backend, owner, _unlock_action("owner", 2))
     batch = _dispatch(backend)
     assert batch is not None
     assert [op.entityOperationSignaled.operation or op.entityOperationCalled.operation
@@ -132,4 +146,68 @@ def test_lock_grant_waits_for_in_flight_entity_batch(backend: InMemoryOrchestrat
     assert _dispatch(backend) is None
 
     backend.CompleteEntityTask(pb.EntityBatchResult(completionToken=batch.completionToken), Mock())
+    _receive_grant(backend, "owner")
+
+
+def test_entity_lock_preserves_its_position_between_signals(backend: InMemoryOrchestrationBackend):
+    owner = _start(backend, "owner")
+    _respond(backend, owner, helpers.new_signal_entity_action(0, ENTITY, "set", "1", "before"), _lock_action("owner", 1))
+    backend.SignalEntity(pb.SignalEntityRequest(instanceId=ENTITY_ID, name="later"), Mock())
+    batch = _dispatch(backend)
+    assert batch is not None
+    assert [op.entityOperationSignaled.operation for op in batch.entityRequestV2.operationRequests] == ["set"]
+    assert _dispatch(backend) is None
+    backend.CompleteEntityTask(pb.EntityBatchResult(
+        completionToken=batch.completionToken, entityState=helpers.get_string_value("1"),
+    ), Mock())
+
+    owner = _receive_grant(backend, "owner")
+    _respond(backend, owner, helpers.new_call_entity_action(2, "owner", ENTITY, "get", None, "read"))
+    batch = _dispatch(backend)
+    assert batch is not None and batch.entityRequestV2.entityState.value == "1"
+    assert [op.entityOperationCalled.operation for op in batch.entityRequestV2.operationRequests] == ["get"]
+
+
+@pytest.mark.parametrize("continue_as_new", [False, True])
+def test_unlock_cancels_pending_lock_request(backend: InMemoryOrchestrationBackend, continue_as_new: bool):
+    backend.SignalEntity(pb.SignalEntityRequest(instanceId=ENTITY_ID, name="in-flight"), Mock())
+    batch = _dispatch(backend)
+    assert batch is not None and batch.entityRequestV2.instanceId == ENTITY_ID
+    _request_lock(backend, "owner")
+    backend.RaiseEvent(pb.RaiseEventRequest(instanceId="owner", name="cancel"), Mock())
+    owner = _dispatch(backend)
+    assert owner is not None and owner.orchestratorRequest.instanceId == "owner"
+    actions = [_unlock_action("owner", 1)]
+    if continue_as_new:
+        actions.append(pb.OrchestratorAction(id=2, completeOrchestration=pb.CompleteOrchestrationAction(
+            orchestrationStatus=pb.ORCHESTRATION_STATUS_CONTINUED_AS_NEW,
+        )))
+    _respond(backend, owner, *actions)
+    backend.CompleteEntityTask(pb.EntityBatchResult(completionToken=batch.completionToken), Mock())
+
+    if continue_as_new:
+        owner = _dispatch(backend)
+        assert owner is not None and owner.orchestratorRequest.instanceId == "owner"
+        assert not any(event.HasField("entityLockGranted") for event in owner.orchestratorRequest.newEvents)
+        _respond(backend, owner, _lock_action("owner"))
+        _receive_grant(backend, "owner")
+    else:
+        assert _dispatch(backend) is None
+        _request_lock(backend, "next-owner")
+        _receive_grant(backend, "next-owner")
+
+
+def test_cleanup_releases_lock_from_replaced_execution(backend: InMemoryOrchestrationBackend):
+    _request_lock(backend, "owner")
+    owner = _receive_grant(backend, "owner")
+    _respond(backend, owner, pb.OrchestratorAction(
+        id=1, completeOrchestration=pb.CompleteOrchestrationAction(
+            orchestrationStatus=pb.ORCHESTRATION_STATUS_TERMINATED,
+        ),
+    ))
+    replacement = _start(backend, "owner", replace=True)
+    _respond(backend, replacement, _lock_action("owner"))
+    assert _dispatch(backend) is None
+    result = backend.CleanEntityStorage(pb.CleanEntityStorageRequest(releaseOrphanedLocks=True), Mock())
+    assert result.orphanedLocksReleased == 1
     _receive_grant(backend, "owner")
