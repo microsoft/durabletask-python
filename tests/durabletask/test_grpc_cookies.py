@@ -1,6 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
+import asyncio
 import threading
 from concurrent import futures
 from unittest.mock import MagicMock
@@ -30,8 +31,10 @@ class RecordingServicer(stubs.TaskHubSidecarServiceServicer):
     def __init__(self, hello_cookies: list[str]):
         self.hello_cookies = hello_cookies
         self.stream_cookies: list[str] = []
+        self.history_trailers: list[str] = []
         self.seen: dict[str, list[str | None]] = {}
         self.completed = threading.Event()
+        self.wait_started = threading.Event()
         self.stop_stream = threading.Event()
         self.fail_completions = False
         self.abort_stream = False
@@ -49,6 +52,13 @@ class RecordingServicer(stubs.TaskHubSidecarServiceServicer):
     def GetInstance(self, request, context):
         self._record("GetInstance", context)
         context.send_initial_metadata([(SET_COOKIE, c) for c in self.hello_cookies])
+        return pb.GetInstanceResponse(exists=False)
+
+    def WaitForInstanceCompletion(self, request, context):
+        finished = threading.Event()
+        context.add_callback(finished.set)
+        self.wait_started.set()
+        finished.wait(timeout=5)
         return pb.GetInstanceResponse(exists=False)
 
     def GetWorkItems(self, request, context):
@@ -84,6 +94,9 @@ class RecordingServicer(stubs.TaskHubSidecarServiceServicer):
         self._record("StreamInstanceHistory", context)
         context.send_initial_metadata([(SET_COOKIE, c) for c in self.stream_cookies])
         yield pb.HistoryChunk()
+        context.set_trailing_metadata([(SET_COOKIE, c) for c in self.history_trailers])
+        if self.abort_stream:
+            context.abort(grpc.StatusCode.UNAVAILABLE, "history failed")
 
 
 @pytest.fixture
@@ -278,6 +291,28 @@ def test_the_jar_ignores_a_cookie_over_4096_bytes_and_keeps_at_most_20(server_fa
     assert set(sent.split("; ")) == {f"c{i:02}=v" for i in range(1, 21)}
 
 
+def test_cookie_path_and_domain_buckets_are_bounded_through_churn(monkeypatch):
+    cookies = CookieInterceptor("site.example.test", secure=True)._cookies
+    jar = cookies._jar
+    clock = MagicMock()
+    monkeypatch.setattr("http.cookiejar.time", clock)
+    clock.time.return_value = 100
+
+    for i in range(300):
+        scope = "Domain=example.test; Max-Age=5" if i % 2 else ""
+        cookies.learn("/rpc", [(SET_COOKIE, f"pin=node; Path=/p{i}; {scope}")])
+
+    assert len(jar) == sum(map(len, jar._cookies.values())) == 20
+    for i in range(280, 300, 2):
+        cookies.learn("/rpc", [(SET_COOKIE, f"pin=; Path=/p{i}; Max-Age=0")])
+    assert set(jar._cookies) == {".example.test"}
+    assert len(jar) == len(jar._cookies[".example.test"]) == 10
+
+    clock.time.return_value += 6
+    assert cookies.prepare("/p299", None) is None
+    assert jar._cookies == {}
+
+
 @pytest.mark.parametrize("extra_byte", [0, 1], ids=["exact-limit", "one-byte-over"])
 def test_cookie_budget_keeps_only_whole_learned_pairs_that_fit(server_factory, extra_byte):
     first = "a=" + "x" * 2045
@@ -380,6 +415,23 @@ def test_cookie_authority_follows_the_dial_target(target, options, expected):
         assert interceptor._cookies._base_url == f"https://{expected}"  # pyright: ignore[reportPrivateUsage]
 
 
+@pytest.mark.parametrize("options", [
+    [("grpc.default_authority", b"site.example.test")],
+    [("grpc.ssl_target_name_override", "site.example.test")],
+    [("grpc.ssl_target_name_override", "other.example.test"), ("grpc.default_authority", "site.example.test")],
+])
+def test_domain_cookies_replay_only_for_the_effective_authority(server_factory, options):
+    address, servicer = server_factory([
+        "pin=node; Domain=site.example.test; Path=/",
+        "wrong=node; Domain=other.example.test; Path=/",
+    ])
+    with TaskHubGrpcClient(host_address=address, channel_options=GrpcChannelOptions(raw_options=options)) as client:
+        client.get_orchestration_state("instance")
+        client.get_orchestration_state("instance")
+
+    assert servicer.seen["GetInstance"] == [None, "pin=node"]
+
+
 def test_workers_do_not_share_a_cookie_jar(server_factory):
     address, _ = server_factory([])
     first = TaskHubGrpcWorker(host_address=address)
@@ -450,6 +502,70 @@ async def test_async_client_learns_a_cookie_from_the_history_stream(server_facto
         await client.get_orchestration_state("instance")
 
     assert servicer.seen["GetInstance"] == ["ARRAffinity=node-s"]
+
+
+@pytest.mark.parametrize("abort", [False, True], ids=["eof", "error"])
+async def test_async_history_interceptor_can_read_messages_and_learn_trailers(server_factory, abort):
+    address, servicer = server_factory([])
+    servicer.stream_cookies = ["pin=headers; Path=/"]
+    servicer.history_trailers = ["pin=trailers; Path=/"]
+    servicer.abort_stream = abort
+
+    class ReadHistory(grpc.aio.UnaryStreamClientInterceptor):
+        async def intercept_unary_stream(self, continuation, client_call_details, request):
+            call = await continuation(client_call_details, request)
+            assert isinstance(call, grpc.aio.UnaryStreamCall)
+
+            async def messages():
+                chunk = await call.read()
+                assert isinstance(chunk, pb.HistoryChunk)
+                await client.get_orchestration_state("instance")
+                yield chunk
+                assert await call.read() is grpc.aio.EOF
+
+            return messages()
+
+    async with AsyncTaskHubGrpcClient(host_address=address, interceptors=[ReadHistory()]) as client:
+        if abort:
+            with pytest.raises(grpc.aio.AioRpcError) as error:
+                await client.get_orchestration_history("instance")
+            assert error.value.code() is grpc.StatusCode.UNAVAILABLE
+        else:
+            assert await client.get_orchestration_history("instance") == []
+        await client.get_orchestration_state("instance")
+
+    assert servicer.seen["GetInstance"] == ["pin=headers", "pin=trailers"]
+
+
+async def test_async_unary_interceptor_can_cancel_a_pending_long_poll(server_factory):
+    class CancelWait(grpc.aio.UnaryUnaryClientInterceptor):
+        async def intercept_unary_unary(self, continuation, client_call_details, request):
+            call = await continuation(client_call_details, request)
+            assert isinstance(call, grpc.aio.UnaryUnaryCall)
+            assert await asyncio.to_thread(servicer.wait_started.wait, 2)
+            assert not call.done()
+            assert call.cancel()
+            assert await call.code() is grpc.StatusCode.CANCELLED
+            return call
+
+    address, servicer = server_factory([])
+    async with AsyncTaskHubGrpcClient(host_address=address, interceptors=[CancelWait()]) as client:
+        with pytest.raises(asyncio.CancelledError):
+            await client.wait_for_orchestration_completion("instance", timeout=3)
+
+
+async def test_completed_unary_teaches_the_next_call_even_before_its_response_is_awaited(server_factory):
+    class RepeatAfterStatus(grpc.aio.UnaryUnaryClientInterceptor):
+        async def intercept_unary_unary(self, continuation, client_call_details, request):
+            first = await continuation(client_call_details, request)
+            assert await first.code() is grpc.StatusCode.OK
+            return await continuation(client_call_details, request)
+
+    address, servicer = server_factory(["pin=node; Path=/"])
+    async with AsyncTaskHubGrpcClient(host_address=address, interceptors=[RepeatAfterStatus()]) as client:
+        await client.get_orchestration_state("instance")
+
+    assert servicer.seen["GetInstance"] == [None, "pin=node"]
 
 
 async def test_async_cookie_set_on_a_failed_call_is_learned(server_factory):

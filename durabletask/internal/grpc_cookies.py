@@ -1,10 +1,12 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
+import asyncio
 import itertools
 import logging
 import urllib.request
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections import deque
+from collections.abc import AsyncIterator, Callable, Iterable, Sequence
 from email.message import Message
 from http.cookiejar import Cookie, CookieJar
 from typing import Any, cast
@@ -44,11 +46,16 @@ class _Response:
         return self._headers
 
 
-def _authority(target: str, options: Iterable[tuple[str, Any]]) -> str | None:
+def _authority(target: str, options: Sequence[tuple[str, Any]]) -> str | None:
     """The host:port the server sees, or None when there is no host to scope cookies to."""
-    for name, value in options:
-        if name == "grpc.default_authority" and isinstance(value, str) and value:
-            return value
+    for option in ("grpc.default_authority", "grpc.ssl_target_name_override"):
+        for name, value in options:
+            if name == option and isinstance(value, (str, bytes)) and value:
+                try:
+                    return value.decode() if isinstance(value, bytes) else value
+                except UnicodeDecodeError:
+                    # The wire authority is not a hostname we can scope cookies to.
+                    return None
 
     if target.partition(":")[0] in _NON_HOST_SCHEMES:
         return None
@@ -62,9 +69,20 @@ def _authority(target: str, options: Iterable[tuple[str, Any]]) -> str | None:
 class _BoundedJar(CookieJar):
     """A cookie jar that ignores a cookie over _MAX_COOKIE_SIZE and drops the oldest over _MAX_COOKIES."""
 
+    _cookies: dict[str, dict[str, dict[str, Cookie]]]
+
     def __init__(self) -> None:
         super().__init__()
         self._sets = itertools.count()
+
+    def clear(self, domain: str | None = None, path: str | None = None, name: str | None = None) -> None:
+        # CookieJar also uses clear() for server deletions and expired cookies.
+        super().clear(domain, path, name)
+        if domain is not None and path is not None:
+            if name is not None and not self._cookies[domain][path]:
+                super().clear(domain, path)
+            if not self._cookies[domain]:
+                super().clear(domain)
 
     def set_cookie(self, cookie: Cookie) -> None:
         if len(cookie.name) + len(cookie.value or "") > _MAX_COOKIE_SIZE:
@@ -238,6 +256,40 @@ class CookieInterceptor(grpc.UnaryUnaryClientInterceptor, grpc.UnaryStreamClient
         return _LearningStream(call, lambda metadata: self._cookies.learn(details.method, metadata))
 
 
+class _AsyncCookies(_Cookies):
+    """Learn unary metadata in completion order without holding up live calls."""
+
+    def __init__(self, authority: str, secure: bool, logger: logging.Logger):
+        super().__init__(authority, secure, logger)
+        self._completed: deque[tuple[str | bytes, grpc.aio.Call]] = deque()
+        self._update: asyncio.Task[None] | None = None
+
+    def unary_done(self, method: str | bytes, call: grpc.aio.Call) -> None:
+        self._completed.append((method, call))
+        if self._update is None or self._update.done():
+            self._update = asyncio.create_task(self._learn_completed())
+            self._update.add_done_callback(self._update_done)
+
+    def _update_done(self, update: asyncio.Task[None]) -> None:
+        if self._update is update:
+            self._update = None
+        if not update.cancelled() and (error := update.exception()) is not None:
+            self._logger.error("Could not learn cookies from a completed gRPC call.", exc_info=error)
+
+    async def _learn_completed(self) -> None:
+        while self._completed:
+            method, call = self._completed.popleft()
+            self.learn(method, await call.initial_metadata())
+            self.learn(method, await call.trailing_metadata())
+
+    async def prepare_async(self, method: str | bytes, metadata: Any) -> Any:
+        # A caller can issue its next RPC as soon as the previous status arrives.
+        # Wait only for metadata from *completed* calls, never for a long poll.
+        if self._update is not None:
+            await asyncio.shield(self._update)
+        return self.prepare(method, metadata)
+
+
 class _AsyncCookieInterceptor:
     """What the unary and the stream interceptors of an aio channel have in common.
 
@@ -245,16 +297,79 @@ class _AsyncCookieInterceptor:
     matches, so each call type needs its own class. Both share one jar.
     """
 
-    def __init__(self, cookies: _Cookies):
+    def __init__(self, cookies: _AsyncCookies):
         self._cookies = cookies
 
-    def _prepare(self, details: grpc.aio.ClientCallDetails) -> grpc.aio.ClientCallDetails:
-        metadata = self._cookies.prepare(details.method, details.metadata)
+    async def _prepare(self, details: grpc.aio.ClientCallDetails) -> grpc.aio.ClientCallDetails:
+        metadata = await self._cookies.prepare_async(details.method, details.metadata)
         if metadata is not details.metadata:
             details = _AsyncClientCallDetails(
                 details.method, details.timeout, metadata,
                 details.credentials, details.wait_for_ready)
         return details
+
+
+# grpc.aio distinguishes real calls from replacement iterators by isinstance.
+@grpc.aio.UnaryStreamCall.register
+class _AsyncLearningStream:
+    def __init__(self, call: grpc.aio.UnaryStreamCall[Any, Any], learn: Callable[[grpc.aio.Metadata], None]):
+        self._call = call
+        self._learn = learn
+        self._headers_done = False
+        self._trailers_done = False
+        self._iterator: AsyncIterator[Any] | None = None
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._call, name)
+
+    def add_done_callback(self, callback: Callable[["_AsyncLearningStream"], None]) -> None:
+        self._call.add_done_callback(lambda _: callback(self))
+
+    async def initial_metadata(self) -> grpc.aio.Metadata:
+        headers = await self._call.initial_metadata()
+        if not self._headers_done:
+            self._learn(headers)
+            self._headers_done = True
+        return headers
+
+    async def trailing_metadata(self) -> grpc.aio.Metadata:
+        trailers = await self._call.trailing_metadata()
+        if not self._headers_done:
+            await self.initial_metadata()
+        if not self._trailers_done:
+            self._learn(trailers)
+            self._trailers_done = True
+        return trailers
+
+    async def _finish_if_done(self) -> None:
+        if self._call.done() and not self._trailers_done:
+            await self.trailing_metadata()
+
+    async def read(self) -> Any:
+        try:
+            item = await self._call.read()
+        except (grpc.aio.AioRpcError, asyncio.CancelledError):
+            await self._finish_if_done()
+            raise
+        if item is grpc.aio.EOF:  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
+            await self._finish_if_done()
+        elif not self._headers_done:
+            await self.initial_metadata()
+        return item
+
+    def __aiter__(self) -> AsyncIterator[Any]:
+        if self._iterator is None:
+            self._iterator = self._messages(aiter(self._call))
+        return self._iterator
+
+    async def _messages(self, messages: AsyncIterator[Any]) -> AsyncIterator[Any]:
+        try:
+            async for message in messages:
+                if not self._headers_done:
+                    await self.initial_metadata()
+                yield message
+        finally:
+            await self._finish_if_done()
 
 
 class _AsyncUnaryCookieInterceptor(_AsyncCookieInterceptor, grpc.aio.UnaryUnaryClientInterceptor):
@@ -263,17 +378,9 @@ class _AsyncUnaryCookieInterceptor(_AsyncCookieInterceptor, grpc.aio.UnaryUnaryC
             continuation: Callable[[grpc.aio.ClientCallDetails, Any], Any],
             client_call_details: grpc.aio.ClientCallDetails,
             request: Any) -> Any:
-        details = self._prepare(client_call_details)
-        call = await continuation(details, request)
-        # The metadata is only there once the call has finished. A failed call
-        # still carries cookies, and its caller gets the error when it awaits.
-        try:
-            await call
-        except grpc.aio.AioRpcError:
-            # Failed calls can still carry affinity cookies in their metadata.
-            pass
-        self._cookies.learn(details.method, await call.initial_metadata())
-        self._cookies.learn(details.method, await call.trailing_metadata())
+        details = await self._prepare(client_call_details)
+        call: grpc.aio.UnaryUnaryCall[Any, Any] = await continuation(details, request)
+        call.add_done_callback(lambda completed: self._cookies.unary_done(details.method, completed))
         return call
 
 
@@ -283,27 +390,9 @@ class _AsyncStreamCookieInterceptor(_AsyncCookieInterceptor, grpc.aio.UnaryStrea
             continuation: Callable[[grpc.aio.ClientCallDetails, Any], Any],
             client_call_details: grpc.aio.ClientCallDetails,
             request: Any) -> Any:
-        details = self._prepare(client_call_details)
+        details = await self._prepare(client_call_details)
         call = await continuation(details, request)
-        return self._learn_from(call, details.method)
-
-    async def _learn_from(self, call: Any, method: bytes | str) -> AsyncIterator[Any]:
-        headers_done = False
-        try:
-            async for message in call:
-                if not headers_done:
-                    # The first message always follows the headers, so this never waits.
-                    headers_done = True
-                    self._cookies.learn(method, await call.initial_metadata())
-                yield message
-        finally:
-            # shortcut: trailers are only learned from a stream that has ended, because
-            # reading the metadata of an unfinished aio call can wait forever; revisit
-            # if a stream's trailer cookie matters before it ends.
-            if call.done():
-                if not headers_done:
-                    self._cookies.learn(method, await call.initial_metadata())
-                self._cookies.learn(method, await call.trailing_metadata())
+        return _AsyncLearningStream(call, lambda metadata: self._cookies.learn(details.method, metadata))
 
 
 def _cookie_authority(
@@ -334,5 +423,5 @@ def create_async_cookie_interceptors(
     scope = _cookie_authority(host_address, secure_channel, channel_options)
     if scope is None:
         return []
-    cookies = _Cookies(*scope, logger=logger)
+    cookies = _AsyncCookies(*scope, logger=logger)
     return [_AsyncUnaryCookieInterceptor(cookies), _AsyncStreamCookieInterceptor(cookies)]
