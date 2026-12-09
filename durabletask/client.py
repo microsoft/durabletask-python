@@ -30,6 +30,10 @@ import durabletask.internal.orchestrator_service_pb2_grpc as stubs
 import durabletask.internal.shared as shared
 import durabletask.internal.tracing as tracing
 from durabletask import task
+from durabletask.internal.grpc_cookies import (
+    create_async_cookie_interceptors,
+    create_cookie_interceptor,
+)
 from durabletask.internal.grpc_resiliency import (
     AsyncClientResiliencyInterceptor,
     ClientResiliencyInterceptor,
@@ -500,11 +504,19 @@ class TaskHubGrpcClient:
             else None
         )
         self._interceptors = self._compose_interceptors(user_interceptors)
+        # What the SDK builds its own channels with: the interceptors above plus
+        # one cookie jar per client, shared by every channel it creates. The jar
+        # goes last so it also sees the metadata the others add, and it is never
+        # given to a caller-provided channel.
+        self._channel_interceptors: list[shared.ClientInterceptor] = list(self._interceptors)
         if channel is None:
+            cookies = create_cookie_interceptor(self._host_address, secure_channel, channel_options, self._logger)
+            if cookies is not None:
+                self._channel_interceptors.append(cookies)
             channel = shared.get_grpc_channel(
                 host_address=self._host_address,
                 secure_channel=secure_channel,
-                interceptors=self._interceptors,
+                interceptors=self._channel_interceptors,
                 channel_options=channel_options,
             )
         # For caller-owned channels we deliberately do not wrap with the
@@ -592,7 +604,7 @@ class TaskHubGrpcClient:
             self._channel = shared.get_grpc_channel(
                 host_address=self._host_address,
                 secure_channel=self._secure_channel,
-                interceptors=self._interceptors,
+                interceptors=self._channel_interceptors,
                 channel_options=self._channel_options,
             )
             self._stub = cast(_SyncTaskHubSidecarServiceStub, stubs.TaskHubSidecarServiceStub(self._channel))
@@ -1049,6 +1061,14 @@ class AsyncTaskHubGrpcClient:
             else None
         )
         self._interceptors = self._compose_interceptors(user_interceptors)
+        # What the SDK builds its own channels with: the interceptors above plus
+        # one cookie jar per client, shared by every channel it creates. The jar
+        # goes last so it also sees the metadata the others add, and it is never
+        # given to a caller-provided channel.
+        self._channel_interceptors: list[shared.AsyncClientInterceptor] = list(self._interceptors)
+        if channel is None:
+            self._channel_interceptors.extend(
+                create_async_cookie_interceptors(self._host_address, secure_channel, channel_options, self._logger))
         # Caller-owned channels cannot be retroactively wrapped with our
         # interceptor (``grpc.aio`` exposes no public equivalent of
         # ``grpc.intercept_channel``). We document this in :meth:`__init__` and
@@ -1087,7 +1107,7 @@ class AsyncTaskHubGrpcClient:
             channel = shared.get_async_grpc_channel(
                 host_address=self._host_address,
                 secure_channel=self._secure_channel,
-                interceptors=self._interceptors,
+                interceptors=self._channel_interceptors,
                 channel_options=self._channel_options,
             )
             stub = cast(
@@ -1182,7 +1202,7 @@ class AsyncTaskHubGrpcClient:
             self._channel = shared.get_async_grpc_channel(
                 host_address=self._host_address,
                 secure_channel=self._secure_channel,
-                interceptors=self._interceptors,
+                interceptors=self._channel_interceptors,
                 channel_options=self._channel_options,
             )
             self._stub = cast(_AsyncTaskHubSidecarServiceStub, stubs.TaskHubSidecarServiceStub(self._channel))
