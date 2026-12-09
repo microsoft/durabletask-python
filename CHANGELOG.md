@@ -42,6 +42,11 @@ non-Task first yield scheduled its work and then failed later with an
 
 FIXED
 
+- gRPC workers now keep one cookie jar per worker and replay HTTP cookies set by
+the backend, such as a load balancer's session-affinity cookie, on later calls. The
+jar is shared across the worker's channels and reconnects, so activity, entity,
+and orchestration completions reach the backend node that dispatched the work.
+Channels passed in by the caller are unchanged.
 - gRPC workers can opt into stream recovery for unconfirmed activity, entity,
 and orchestration outcomes on backends that release deliveries on disconnect.
 See [worker stream recovery](docs/supported-patterns.md#grpc-worker-stream-recovery).

@@ -50,6 +50,7 @@ from durabletask.internal.grpc_resiliency import (
 )
 from durabletask.payload import helpers as payload_helpers
 from durabletask import task
+from durabletask.internal.grpc_cookies import WorkerCookieInterceptor
 from durabletask.internal.grpc_interceptor import DefaultClientInterceptorImpl
 from durabletask.internal.asyncio_loop import DurableEventLoop
 from durabletask.payload.store import PayloadStore
@@ -706,6 +707,14 @@ class TaskHubGrpcWorker:
             self._interceptors = [DefaultClientInterceptorImpl(metadata)]
         else:
             self._interceptors = None
+        # What the SDK builds its own channels with: the caller's interceptors
+        # plus one cookie jar per worker, shared by every channel it creates.
+        # The jar goes last so it also sees the caller's metadata, and it is
+        # never given to a caller-provided channel.
+        self._channel_interceptors: list[shared.ClientInterceptor] = list(self._interceptors or [])
+        if self._owns_channel:
+            self._channel_interceptors.append(
+                WorkerCookieInterceptor(*shared.resolve_target(self._host_address, secure_channel)))
 
         self._async_worker_manager = _AsyncWorkerManager(self._concurrency_options, self._logger)
         self._maximum_timer_interval = maximum_timer_interval
@@ -923,7 +932,7 @@ class TaskHubGrpcWorker:
                     current_channel = shared.get_grpc_channel(
                         self._host_address,
                         self._secure_channel,
-                        self._interceptors,
+                        self._channel_interceptors,
                         channel_options=self._channel_options,
                     )
                 current_stub = stubs.TaskHubSidecarServiceStub(current_channel)
