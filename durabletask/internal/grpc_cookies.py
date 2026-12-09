@@ -245,6 +245,7 @@ class _AsyncUnaryCookieInterceptor(_AsyncCookieInterceptor, grpc.aio.UnaryUnaryC
         try:
             await call
         except grpc.aio.AioRpcError:
+            # Failed calls can still carry affinity cookies in their metadata.
             pass
         self._cookies.learn(details.method, await call.initial_metadata())
         self._cookies.learn(details.method, await call.trailing_metadata())
