@@ -1,10 +1,11 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
+import itertools
 import urllib.request
 from collections.abc import AsyncIterator, Callable, Iterable
 from email.message import Message
-from http.cookiejar import CookieJar
+from http.cookiejar import Cookie, CookieJar
 from typing import Any, cast
 
 import grpc
@@ -21,6 +22,14 @@ _COOKIE = "cookie"
 _SET_COOKIE = "set-cookie"
 # Targets that are not a host name, so there is no cookie domain to match.
 _NON_HOST_SCHEMES = ("ipv4", "ipv6", "unix", "unix-abstract", "vsock", "xds")
+# The limits of .NET's CookieContainer: 20 cookies per host and 4096 bytes per cookie, so a backend
+# that keeps setting new cookies cannot grow the jar without bound.
+# shortcut: the whole `cookie` header is not capped either, as in .NET, so a backend that sets 20
+# cookies of nearly 4096 bytes would break its own calls. Revisit if a backend is not trusted to
+# set small cookies.
+_MAX_COOKIES = 20
+_MAX_COOKIE_SIZE = 4096
+_AGE = "durabletask-age"
 
 
 class _Response:
@@ -49,6 +58,25 @@ def _authority(target: str, options: Iterable[tuple[str, Any]]) -> str | None:
     return target or None
 
 
+class _BoundedJar(CookieJar):
+    """A cookie jar that ignores a cookie over _MAX_COOKIE_SIZE and drops the oldest over _MAX_COOKIES."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._sets = itertools.count()
+
+    def set_cookie(self, cookie: Cookie) -> None:
+        if len(cookie.name) + len(cookie.value or "") > _MAX_COOKIE_SIZE:
+            return
+        # The jar iterates by domain, path and name, not by age, so a cookie carries its own age.
+        cookie.set_nonstandard_attr(_AGE, str(next(self._sets)))
+        super().set_cookie(cookie)
+        cookies = list(self)
+        if len(cookies) > _MAX_COOKIES:
+            oldest = min(cookies, key=lambda c: int(c.get_nonstandard_attr(_AGE, "0")))
+            self.clear(oldest.domain, oldest.path, oldest.name)
+
+
 class _Cookies:
     """The cookies a worker or client keeps for its backend, like an HTTP client would.
 
@@ -63,28 +91,36 @@ class _Cookies:
 
     def __init__(self, authority: str, secure: bool):
         self._base_url = f"{'https' if secure else 'http'}://{authority}"
-        self._jar = CookieJar()
+        self._jar = _BoundedJar()
 
     def _request(self, method: str | bytes) -> urllib.request.Request:
         # A sync channel gives the method as str, an aio channel as bytes.
         path = method.decode() if isinstance(method, bytes) else method
         return urllib.request.Request(self._base_url + path)
 
-    def prepare(self, method: str | bytes, metadata: Any) -> tuple[Any, bool]:
-        """Return the call metadata with the jar's cookie, and whether the jar applies."""
-        # shortcut: caller-supplied cookie metadata wins and the jar is neither read
-        # nor updated for that call instead of merging by name; revisit if a caller
-        # needs both.
-        if any(key.lower() == _COOKIE for key, _ in metadata or ()):
-            return metadata, False
-
+    def prepare(self, method: str | bytes, metadata: Any) -> Any:
+        """Return the call metadata with the jar's cookies added."""
         request = self._request(method)
         self._jar.add_cookie_header(request)
         cookie = request.get_header("Cookie")
-        return ([*(metadata or ()), (_COOKIE, cookie)] if cookie else metadata), True
+        if not cookie:
+            return metadata
+
+        # A cookie the caller sets itself wins over the jar's cookie of the same name.
+        own = {
+            pair.partition("=")[0].strip()
+            for key, value in metadata or ()
+            if key.lower() == _COOKIE and isinstance(value, str)
+            for pair in value.split(";")
+        }
+        rest = [pair for pair in cookie.split("; ") if pair.partition("=")[0] not in own]
+        return [*(metadata or ()), (_COOKIE, "; ".join(rest))] if rest else metadata
 
     def learn(self, method: str | bytes, metadata: Iterable[tuple[str, Any]] | None) -> None:
         # A call that failed inside an interceptor has no metadata to read.
+        # shortcut: gRPC retries run below the interceptors, so the cookies of an attempt that
+        # was retried are not seen, only those of the last attempt; revisit if a backend sets
+        # a cookie on a failed attempt that matters.
         request = self._request(method)
         # One header at a time, in wire order, so a later delete beats an earlier set.
         for key, value in metadata or ():
@@ -122,6 +158,9 @@ class _LearningStream:
         self._learn_headers()
         return item
 
+    # The older spelling of next(), so a caller of stream.next() feeds the jar too.
+    next = __next__
+
     def _learn_headers(self) -> None:
         # The first message always follows the headers, so this never blocks.
         if not self._headers_done:
@@ -141,27 +180,25 @@ class CookieInterceptor(grpc.UnaryUnaryClientInterceptor, grpc.UnaryStreamClient
     def __init__(self, authority: str, secure: bool):
         self._cookies = _Cookies(authority, secure)
 
-    def _prepare(
-            self,
-            details: grpc.ClientCallDetails) -> tuple[grpc.ClientCallDetails, bool]:
-        metadata, use_jar = self._cookies.prepare(details.method, details.metadata)
+    def _prepare(self, details: grpc.ClientCallDetails) -> grpc.ClientCallDetails:
+        metadata = self._cookies.prepare(details.method, details.metadata)
         if metadata is not details.metadata:
             details = _ClientCallDetails(
                 details.method, details.timeout, metadata,
                 details.credentials, details.wait_for_ready, details.compression)
-        return details, use_jar
+        return details
 
     def intercept_unary_unary(
             self,
             continuation: Callable[[grpc.ClientCallDetails, Any], Any],
             client_call_details: grpc.ClientCallDetails,
             request: Any) -> Any:
-        details, use_jar = self._prepare(client_call_details)
+        details = self._prepare(client_call_details)
         call = continuation(details, request)
         # shortcut: only calls that already finished are learned from, which is
         # every blocking call the SDK makes. Reading metadata of a pending call
         # from grpc's callback thread can hang, so future() calls are skipped.
-        if use_jar and call.done():
+        if call.done():
             self._cookies.learn(details.method, call.initial_metadata())
             self._cookies.learn(details.method, call.trailing_metadata())
         return call
@@ -171,10 +208,8 @@ class CookieInterceptor(grpc.UnaryUnaryClientInterceptor, grpc.UnaryStreamClient
             continuation: Callable[[grpc.ClientCallDetails, Any], Any],
             client_call_details: grpc.ClientCallDetails,
             request: Any) -> Any:
-        details, use_jar = self._prepare(client_call_details)
+        details = self._prepare(client_call_details)
         call = continuation(details, request)
-        if not use_jar:
-            return call
         return _LearningStream(call, lambda metadata: self._cookies.learn(details.method, metadata))
 
 
@@ -188,15 +223,13 @@ class _AsyncCookieInterceptor:
     def __init__(self, cookies: _Cookies):
         self._cookies = cookies
 
-    def _prepare(
-            self,
-            details: grpc.aio.ClientCallDetails) -> tuple[grpc.aio.ClientCallDetails, bool]:
-        metadata, use_jar = self._cookies.prepare(details.method, details.metadata)
+    def _prepare(self, details: grpc.aio.ClientCallDetails) -> grpc.aio.ClientCallDetails:
+        metadata = self._cookies.prepare(details.method, details.metadata)
         if metadata is not details.metadata:
             details = _AsyncClientCallDetails(
                 details.method, details.timeout, metadata,
                 details.credentials, details.wait_for_ready)
-        return details, use_jar
+        return details
 
 
 class _AsyncUnaryCookieInterceptor(_AsyncCookieInterceptor, grpc.aio.UnaryUnaryClientInterceptor):
@@ -205,17 +238,16 @@ class _AsyncUnaryCookieInterceptor(_AsyncCookieInterceptor, grpc.aio.UnaryUnaryC
             continuation: Callable[[grpc.aio.ClientCallDetails, Any], Any],
             client_call_details: grpc.aio.ClientCallDetails,
             request: Any) -> Any:
-        details, use_jar = self._prepare(client_call_details)
+        details = self._prepare(client_call_details)
         call = await continuation(details, request)
-        if use_jar:
-            # The metadata is only there once the call has finished. A failed call
-            # still carries cookies, and its caller gets the error when it awaits.
-            try:
-                await call
-            except grpc.aio.AioRpcError:
-                pass
-            self._cookies.learn(details.method, await call.initial_metadata())
-            self._cookies.learn(details.method, await call.trailing_metadata())
+        # The metadata is only there once the call has finished. A failed call
+        # still carries cookies, and its caller gets the error when it awaits.
+        try:
+            await call
+        except grpc.aio.AioRpcError:
+            pass
+        self._cookies.learn(details.method, await call.initial_metadata())
+        self._cookies.learn(details.method, await call.trailing_metadata())
         return call
 
 
@@ -225,20 +257,26 @@ class _AsyncStreamCookieInterceptor(_AsyncCookieInterceptor, grpc.aio.UnaryStrea
             continuation: Callable[[grpc.aio.ClientCallDetails, Any], Any],
             client_call_details: grpc.aio.ClientCallDetails,
             request: Any) -> Any:
-        details, use_jar = self._prepare(client_call_details)
+        details = self._prepare(client_call_details)
         call = await continuation(details, request)
-        return self._learn_from(call, details.method) if use_jar else call
+        return self._learn_from(call, details.method)
 
     async def _learn_from(self, call: Any, method: bytes | str) -> AsyncIterator[Any]:
+        headers_done = False
         try:
             async for message in call:
+                if not headers_done:
+                    # The first message always follows the headers, so this never waits.
+                    headers_done = True
+                    self._cookies.learn(method, await call.initial_metadata())
                 yield message
         finally:
-            # shortcut: only a stream that ran to its end is learned from, because
-            # reading the metadata of an unfinished aio call can wait forever;
-            # revisit if a stream's own cookie matters before it ends.
+            # shortcut: trailers are only learned from a stream that has ended, because
+            # reading the metadata of an unfinished aio call can wait forever; revisit
+            # if a stream's trailer cookie matters before it ends.
             if call.done():
-                self._cookies.learn(method, await call.initial_metadata())
+                if not headers_done:
+                    self._cookies.learn(method, await call.initial_metadata())
                 self._cookies.learn(method, await call.trailing_metadata())
 
 

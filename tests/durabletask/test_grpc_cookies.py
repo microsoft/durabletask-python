@@ -37,8 +37,9 @@ class RecordingServicer(stubs.TaskHubSidecarServiceServicer):
         self.abort_stream = False
 
     def _record(self, name: str, context: grpc.ServicerContext) -> None:
-        cookie = dict(context.invocation_metadata()).get("cookie")
-        self.seen.setdefault(name, []).append(cookie)  # type: ignore[arg-type]
+        # An HTTP server joins repeated cookie headers with "; ", so do the same.
+        cookies = [value for key, value in context.invocation_metadata() if key == "cookie"]
+        self.seen.setdefault(name, []).append("; ".join(cookies) or None)  # type: ignore[arg-type]
 
     def Hello(self, request, context):
         self._record("Hello", context)
@@ -216,40 +217,57 @@ def test_secure_cookie_is_not_sent_over_plaintext(server_factory):
     assert servicer.seen["Hello"] == [None, None]
 
 
-def test_caller_cookie_metadata_wins(server_factory):
-    address, servicer = server_factory(["ARRAffinity=node-a; Path=/"])
+def test_caller_cookie_wins_by_name_and_the_jar_adds_the_others(server_factory):
+    address, servicer = server_factory(["ARRAffinity=node-a; Path=/", "other=1; Path=/"])
     stub_channel = _channel(address, CookieInterceptor(address, secure=False))
     stub = stubs.TaskHubSidecarServiceStub(stub_channel)
 
     stub.Hello(empty_pb2.Empty())
-    stub.Hello(empty_pb2.Empty(), metadata=(("cookie", "custom=1"),))
+    stub.Hello(empty_pb2.Empty(), metadata=(("cookie", "ARRAffinity=pinned"),))
     stub_channel.close()
 
-    assert servicer.seen["Hello"] == [None, "custom=1"]
+    assert servicer.seen["Hello"] == [None, "ARRAffinity=pinned; other=1"]
 
 
-def test_call_with_caller_cookie_does_not_change_the_jar(server_factory):
+def test_a_call_with_its_own_cookie_still_teaches_the_jar(server_factory):
     address, servicer = server_factory(["ARRAffinity=node-a; Path=/"])
     stub_channel = _channel(address, CookieInterceptor(address, secure=False))
     stub = stubs.TaskHubSidecarServiceStub(stub_channel)
 
     stub.Hello(empty_pb2.Empty())
     servicer.hello_cookies = ["ARRAffinity=node-b; Path=/"]
-    stub.Hello(empty_pb2.Empty(), metadata=(("cookie", "custom=1"),))
+    stub.Hello(empty_pb2.Empty(), metadata=(("cookie", "ARRAffinity=pinned"),))
     stub.Hello(empty_pb2.Empty())
     stub_channel.close()
 
-    assert servicer.seen["Hello"] == [None, "custom=1", "ARRAffinity=node-a"]
+    assert servicer.seen["Hello"] == [None, "ARRAffinity=pinned", "ARRAffinity=node-b"]
 
 
-def test_cookie_set_only_on_the_work_stream_is_learned(server_factory):
+def test_the_jar_ignores_a_cookie_over_4096_bytes_and_keeps_at_most_20(server_factory):
+    # The big cookie comes last, so only the size check keeps it out, not the cap.
+    cookies = [f"c{i:02}=v; Path=/" for i in range(21)] + ["big=" + "a" * 4094 + "; Path=/"]
+    address, servicer = server_factory(cookies)
+    stub_channel = _channel(address, CookieInterceptor(address, secure=False))
+    stub = stubs.TaskHubSidecarServiceStub(stub_channel)
+
+    stub.Hello(empty_pb2.Empty())
+    stub.Hello(empty_pb2.Empty())
+    stub_channel.close()
+
+    sent = servicer.seen["Hello"][1]
+    assert sent is not None
+    assert set(sent.split("; ")) == {f"c{i:02}=v" for i in range(1, 21)}
+
+
+@pytest.mark.parametrize("read", [next, lambda stream: stream.next()], ids=["next()", ".next()"])
+def test_cookie_set_only_on_the_work_stream_is_learned(server_factory, read):
     address, servicer = server_factory([])
     servicer.stream_cookies = ["ARRAffinity=node-s; Path=/"]
     stub_channel = _channel(address, CookieInterceptor(address, secure=False))
     stub = stubs.TaskHubSidecarServiceStub(stub_channel)
 
     stream = stub.GetWorkItems(pb.GetWorkItemsRequest())
-    next(stream)
+    read(stream)
     stub.AbandonTaskActivityWorkItem(pb.AbandonActivityTaskRequest())
     stream.cancel()
     stub_channel.close()
@@ -396,3 +414,23 @@ async def test_async_cookie_set_on_a_stream_is_learned_when_it_ends(server_facto
     await channel.close()
 
     assert servicer.seen["Abandon"] == ["ARRAffinity=node-s"]
+
+
+async def test_async_stream_cookie_is_learned_with_the_first_message_and_not_again_at_the_end(server_factory):
+    address, servicer = server_factory([])
+    servicer.stream_cookies = ["ARRAffinity=node-s; Path=/"]
+    channel = _aio_channel(address)
+    stub = stubs.TaskHubSidecarServiceStub(channel)
+
+    messages = aiter(stub.GetWorkItems(pb.GetWorkItemsRequest()))
+    await anext(messages)
+    # The stream is still open, and a newer cookie from another call must survive its end.
+    servicer.hello_cookies = ["ARRAffinity=node-u; Path=/"]
+    await stub.GetInstance(pb.GetInstanceRequest(instanceId="instance"))
+    servicer.stop_stream.set()
+    async for _ in messages:
+        pass
+    await stub.GetInstance(pb.GetInstanceRequest(instanceId="instance"))
+    await channel.close()
+
+    assert servicer.seen["GetInstance"] == ["ARRAffinity=node-s", "ARRAffinity=node-u"]
