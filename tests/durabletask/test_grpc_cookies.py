@@ -278,18 +278,64 @@ def test_the_jar_ignores_a_cookie_over_4096_bytes_and_keeps_at_most_20(server_fa
     assert set(sent.split("; ")) == {f"c{i:02}=v" for i in range(1, 21)}
 
 
+@pytest.mark.parametrize("extra_byte", [0, 1], ids=["exact-limit", "one-byte-over"])
+def test_cookie_budget_keeps_only_whole_learned_pairs_that_fit(server_factory, extra_byte):
+    first = "a=" + "x" * 2045
+    second = "b=" + "y" * (2045 + extra_byte)
+    assert len(f"{first}; {second}") == 4096 + extra_byte
+    address, servicer = server_factory([f"{pair}; Path=/" for pair in (first, second, "c=1")])
+
+    with _channel(address, CookieInterceptor(address, secure=False)) as channel:
+        stub = stubs.TaskHubSidecarServiceStub(channel)
+        stub.Hello(empty_pb2.Empty())
+        stub.Hello(empty_pb2.Empty())
+
+    # If the second pair doesn't fit, the smaller third pair still can.
+    assert servicer.seen["Hello"] == [None, f"{first}; {second if not extra_byte else 'c=1'}"]
+
+
+@pytest.mark.parametrize("extra_bytes", [0, 1, 100], ids=["exact-limit", "one-byte-over", "caller-alone-over"])
+def test_caller_cookie_fields_share_the_budget_and_are_never_trimmed(extra_bytes, caplog):
+    jar = CookieInterceptor("localhost:4001", secure=False)._cookies  # pyright: ignore[reportPrivateUsage]
+    method = "/TaskHubSidecarService/Hello"
+    jar.learn(method, [(SET_COOKIE, "pin=backend; Path=/"), (SET_COOKIE, "id=7; Path=/")])
+    # Both caller fields are sent and count, even though their names are the same.
+    padding = "x" * (4096 - len("pin=; pin=user; id=7") + extra_bytes)
+    caller = (("cookie", f"pin={padding}"), (b"cookie", b"pin=user"), ("x-custom", "untouched"))
+
+    prepared = jar.prepare(method, caller)
+
+    if extra_bytes:
+        assert prepared is caller
+        assert len(caplog.records) == 1
+        assert "cookie" in caplog.text
+        assert padding not in caplog.text and "id=7" not in caplog.text
+    else:
+        assert prepared == [*caller, ("cookie", "id=7")]
+        assert not caplog.records
+
+
 @pytest.mark.parametrize("read", [next, lambda stream: stream.next()], ids=["next()", ".next()"])
-def test_cookie_set_only_on_the_work_stream_is_learned(server_factory, read):
+def test_caller_interceptor_gets_a_cancellable_grpc_call_that_learns_stream_cookies(server_factory, read):
+    call_checks: list[bool] = []
+
+    class CallerInterceptor(grpc.UnaryStreamClientInterceptor):
+        def intercept_unary_stream(self, continuation, client_call_details, request):
+            call = continuation(client_call_details, request)
+            call_checks.append(isinstance(call, grpc.Call))
+            return call
+
     address, servicer = server_factory([])
     servicer.stream_cookies = ["ARRAffinity=node-s; Path=/"]
-    stub_channel = _channel(address, CookieInterceptor(address, secure=False))
-    stub = stubs.TaskHubSidecarServiceStub(stub_channel)
-
-    stream = stub.GetWorkItems(pb.GetWorkItemsRequest())
-    read(stream)
-    stub.AbandonTaskActivityWorkItem(pb.AbandonActivityTaskRequest())
-    stream.cancel()
-    stub_channel.close()
+    with grpc.intercept_channel(
+            grpc.insecure_channel(address), CallerInterceptor(), CookieInterceptor(address, secure=False)) as channel:
+        stub = stubs.TaskHubSidecarServiceStub(channel)
+        stream = stub.GetWorkItems(pb.GetWorkItemsRequest(), timeout=10)
+        assert call_checks == [True]
+        read(stream)
+        stub.AbandonTaskActivityWorkItem(pb.AbandonActivityTaskRequest())
+        stream.cancel()
+        assert stream.code() is grpc.StatusCode.CANCELLED
 
     assert servicer.seen["GetWorkItems"] == [None]
     assert servicer.seen["Abandon"] == ["ARRAffinity=node-s"]

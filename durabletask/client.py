@@ -510,7 +510,7 @@ class TaskHubGrpcClient:
         # given to a caller-provided channel.
         self._channel_interceptors: list[shared.ClientInterceptor] = list(self._interceptors)
         if channel is None:
-            cookies = create_cookie_interceptor(self._host_address, secure_channel, channel_options)
+            cookies = create_cookie_interceptor(self._host_address, secure_channel, channel_options, self._logger)
             if cookies is not None:
                 self._channel_interceptors.append(cookies)
             channel = shared.get_grpc_channel(
@@ -1068,7 +1068,7 @@ class AsyncTaskHubGrpcClient:
         self._channel_interceptors: list[shared.AsyncClientInterceptor] = list(self._interceptors)
         if channel is None:
             self._channel_interceptors.extend(
-                create_async_cookie_interceptors(self._host_address, secure_channel, channel_options))
+                create_async_cookie_interceptors(self._host_address, secure_channel, channel_options, self._logger))
         # Caller-owned channels cannot be retroactively wrapped with our
         # interceptor (``grpc.aio`` exposes no public equivalent of
         # ``grpc.intercept_channel``). We document this in :meth:`__init__` and

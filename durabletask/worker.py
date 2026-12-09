@@ -713,7 +713,7 @@ class TaskHubGrpcWorker:
         # never given to a caller-provided channel.
         self._channel_interceptors: list[shared.ClientInterceptor] = list(self._interceptors or [])
         if self._owns_channel:
-            cookies = create_cookie_interceptor(self._host_address, secure_channel, self._channel_options)
+            cookies = create_cookie_interceptor(self._host_address, secure_channel, self._channel_options, self._logger)
             if cookies is not None:
                 self._channel_interceptors.append(cookies)
 

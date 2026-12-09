@@ -2,6 +2,7 @@
 # Licensed under the MIT License.
 
 import itertools
+import logging
 import urllib.request
 from collections.abc import AsyncIterator, Callable, Iterable
 from email.message import Message
@@ -20,15 +21,15 @@ from durabletask.internal.grpc_interceptor import (
 
 _COOKIE = "cookie"
 _SET_COOKIE = "set-cookie"
+_LOGGER = logging.getLogger(__name__)
 # Targets that are not a host name, so there is no cookie domain to match.
 _NON_HOST_SCHEMES = ("ipv4", "ipv6", "unix", "unix-abstract", "vsock", "xds")
 # The limits of .NET's CookieContainer: 20 cookies per host and 4096 bytes per cookie, so a backend
 # that keeps setting new cookies cannot grow the jar without bound.
-# shortcut: the whole `cookie` header is not capped either, as in .NET, so a backend that sets 20
-# cookies of nearly 4096 bytes would break its own calls. Revisit if a backend is not trusted to
-# set small cookies.
 _MAX_COOKIES = 20
 _MAX_COOKIE_SIZE = 4096
+# Budget the combined Cookie value, leaving room for other metadata under a typical 8 KiB limit.
+_MAX_COOKIE_HEADER_SIZE = 4096
 _AGE = "durabletask-age"
 
 
@@ -89,9 +90,10 @@ class _Cookies:
     reach another host.
     """
 
-    def __init__(self, authority: str, secure: bool):
+    def __init__(self, authority: str, secure: bool, logger: logging.Logger):
         self._base_url = f"{'https' if secure else 'http'}://{authority}"
         self._jar = _BoundedJar()
+        self._logger = logger
 
     def _request(self, method: str | bytes) -> urllib.request.Request:
         # A sync channel gives the method as str, an aio channel as bytes.
@@ -106,20 +108,36 @@ class _Cookies:
         if not cookie:
             return metadata
 
-        # A cookie the caller sets itself wins over the jar's cookie of the same name.
-        own: set[str] = set()
+        # Caller fields win by name and are never changed. Charge each field and the "; "
+        # that would follow it in the combined Cookie value if we appended any jar cookies.
+        remaining = _MAX_COOKIE_HEADER_SIZE
+        caller_names: set[str] = set()
         for key, value in metadata or ():
-            if key.lower() != _COOKIE:
+            if key.lower() not in (_COOKIE, b"cookie") or not isinstance(value, (str, bytes)):
                 continue
+            remaining -= (len(value.encode()) if isinstance(value, str) else len(value)) + 2
             if isinstance(value, bytes):
                 try:
                     value = value.decode("ascii")
                 except UnicodeDecodeError:
                     continue
-            if isinstance(value, str):
-                own.update(pair.partition("=")[0].strip() for pair in value.split(";"))
-        rest = [pair for pair in cookie.split("; ") if pair.partition("=")[0] not in own]
-        return [*(metadata or ()), (_COOKIE, "; ".join(rest))] if rest else metadata
+            caller_names.update(pair.partition("=")[0].strip() for pair in value.split(";"))
+
+        added: list[str] = []
+        skipped = 0
+        for pair in cookie.split("; "):
+            if pair.partition("=")[0] in caller_names:
+                continue
+            size = len(pair.encode()) + (2 if added else 0)
+            if size > remaining:
+                skipped += 1
+                continue
+            added.append(pair)
+            remaining -= size
+        if skipped:
+            self._logger.warning("Skipped %d learned cookie pairs to avoid exceeding the %d-byte Cookie value limit.",
+                                 skipped, _MAX_COOKIE_HEADER_SIZE)
+        return [*(metadata or ()), (_COOKIE, "; ".join(added))] if added else metadata
 
     def learn(self, method: str | bytes, metadata: Iterable[tuple[str, Any]] | None) -> None:
         # A call that failed inside an interceptor has no metadata to read.
@@ -133,6 +151,8 @@ class _Cookies:
                 self._jar.extract_cookies(cast(Any, _Response(value)), request)
 
 
+# A virtual subclass keeps grpc.Call's abstract methods from shadowing __getattr__.
+@grpc.Call.register
 class _LearningStream:
     """A streaming call that feeds the jar with the cookies the server sets on it.
 
@@ -182,8 +202,8 @@ class _LearningStream:
 class CookieInterceptor(grpc.UnaryUnaryClientInterceptor, grpc.UnaryStreamClientInterceptor):
     """Gives the calls of a sync channel the cookies the backend set."""
 
-    def __init__(self, authority: str, secure: bool):
-        self._cookies = _Cookies(authority, secure)
+    def __init__(self, authority: str, secure: bool, logger: logging.Logger = _LOGGER):
+        self._cookies = _Cookies(authority, secure, logger)
 
     def _prepare(self, details: grpc.ClientCallDetails) -> grpc.ClientCallDetails:
         metadata = self._cookies.prepare(details.method, details.metadata)
@@ -298,19 +318,21 @@ def _cookie_authority(
 def create_cookie_interceptor(
         host_address: str | None,
         secure_channel: bool,
-        channel_options: GrpcChannelOptions | None) -> CookieInterceptor | None:
+        channel_options: GrpcChannelOptions | None,
+        logger: logging.Logger = _LOGGER) -> CookieInterceptor | None:
     """The interceptor for a sync channel, or None when the target has no host to scope cookies to."""
     scope = _cookie_authority(host_address, secure_channel, channel_options)
-    return CookieInterceptor(*scope) if scope else None
+    return CookieInterceptor(*scope, logger=logger) if scope else None
 
 
 def create_async_cookie_interceptors(
         host_address: str | None,
         secure_channel: bool,
-        channel_options: GrpcChannelOptions | None) -> list[shared.AsyncClientInterceptor]:
+        channel_options: GrpcChannelOptions | None,
+        logger: logging.Logger = _LOGGER) -> list[shared.AsyncClientInterceptor]:
     """The interceptors for an aio channel, empty when the target has no host to scope cookies to."""
     scope = _cookie_authority(host_address, secure_channel, channel_options)
     if scope is None:
         return []
-    cookies = _Cookies(*scope)
+    cookies = _Cookies(*scope, logger=logger)
     return [_AsyncUnaryCookieInterceptor(cookies), _AsyncStreamCookieInterceptor(cookies)]

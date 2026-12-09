@@ -46,10 +46,9 @@ FIXED
 set by the backend, such as a load balancer's session-affinity cookie, on later calls. The jar
 learns cookies from response headers and trailers, including a cookie that the backend sets only
 on the work-item stream. It is shared across the channels and reconnects of one client or worker,
-so activity, entity, and orchestration completions reach the backend node that dispatched the
-work. The jar keeps at most 20 cookies of 4096 bytes each. A cookie that a call sets itself is
-sent as given and the jar adds only its other cookies. Channels passed in by the caller are
-unchanged.
+so follow-up calls can reach the same backend node. The jar keeps at most 20 cookies of 4096 bytes
+each. Caller cookies are sent unchanged and take precedence. The SDK skips learned cookies that
+would take the combined Cookie value over 4096 bytes. Caller-provided channels are unchanged.
 - gRPC workers can opt into stream recovery for unconfirmed activity, entity,
 and orchestration outcomes on backends that release deliveries on disconnect.
 See [worker stream recovery](docs/supported-patterns.md#grpc-worker-stream-recovery).
