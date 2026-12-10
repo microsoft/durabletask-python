@@ -50,7 +50,12 @@ def test_explicit_none_max_retry_interval_is_uncapped() -> None:
 
 
 @pytest.mark.parametrize(("coefficient", "attempt"), [(2.0, 1100), (1e200, 3)])
-@pytest.mark.parametrize("cap", [timedelta(milliseconds=1), timedelta(0)])
+@pytest.mark.parametrize("cap", [
+    timedelta(milliseconds=1),
+    timedelta(0),
+    timedelta(days=100000, microseconds=1),
+    timedelta.max,
+])
 def test_capped_backoff_does_not_overflow(coefficient: float, attempt: int, cap: timedelta) -> None:
     policy = task.RetryPolicy(
         first_retry_interval=timedelta(milliseconds=1),

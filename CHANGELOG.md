@@ -56,7 +56,11 @@ uncapped delays.
 > `DurableTaskSchedulerWorker` does not split timers. Orchestration code that
 > branches on `RetryPolicy.max_retry_interval` also sees the new value during
 > replay, on any worker. Drain affected instances on the previous SDK, or set
-> `max_retry_interval=None` on those policies before upgrading.
+> `max_retry_interval=None` on those policies before upgrading. The mismatch
+> also applies in reverse, so don't let previous-SDK and upgraded workers process
+> the same affected instances during a rolling deployment or rollback: keep
+> explicit `None` on both versions throughout that window, or run the versions
+> in separate task hubs.
 
 FIXED
 

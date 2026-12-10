@@ -888,8 +888,10 @@ class RetryableTask(CompletableTask[T]):
             # The uncapped delay is unrepresentable; let max_retry_interval bound it.
             next_delay_f = math.inf if first_retry_seconds > 0 else 0.0
 
-        if self._retry_policy.max_retry_interval is not None:
-            next_delay_f = min(next_delay_f, self._retry_policy.max_retry_interval.total_seconds())
+        max_retry_interval = self._retry_policy.max_retry_interval
+        if max_retry_interval is not None and next_delay_f >= max_retry_interval.total_seconds():
+            # Return the configured cap exactly; converting it through a float can round or overflow.
+            return max_retry_interval
 
         return timedelta(seconds=next_delay_f)
 
