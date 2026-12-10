@@ -1190,7 +1190,7 @@ class InMemoryOrchestrationBackend(stubs.TaskHubSidecarServiceServicer):
         with self._lock:
             if request.releaseOrphanedLocks:
                 for ent in self._entities.values():
-                    if ent.lock is not None and not self._is_active_lock_owner(ent.lock):
+                    if ent.lock is not None and self._active_orchestration(ent.lock.parent_instance_id) is None:
                         self._release_entity_lock(ent)
                         locks_released += 1
                 self._try_grant_pending_locks()
@@ -1801,11 +1801,10 @@ class InMemoryOrchestrationBackend(stubs.TaskHubSidecarServiceServicer):
 
             def matches(lock: PendingLockRequest) -> bool:
                 return (lock.parent_instance_id == unlock.parentInstanceId.value
-                        and lock.parent_execution_identity is instance.execution_identity
                         and lock.critical_section_id == unlock.criticalSectionId)
 
             for pending in self._pending_lock_requests[:]:
-                if matches(pending):
+                if pending.parent_execution_identity is instance.execution_identity and matches(pending):
                     self._pending_lock_requests.remove(pending)
                     self._remove_lock_markers(pending)
 
@@ -1820,7 +1819,7 @@ class InMemoryOrchestrationBackend(stubs.TaskHubSidecarServiceServicer):
         deferred: list[pb.HistoryEvent | PendingLockRequest] = []
         lock = entity.lock
         before_lock_request = True
-        owner_is_active = lock is not None and self._is_active_lock_owner(lock)
+        owner_is_active = lock is not None and self._active_orchestration(lock.parent_instance_id) is not None
         # Unlocked entities process only the prefix before the next request;
         # a current owner's calls can bypass both markers and deferred work.
         for item in entity.pending_work:
@@ -1841,17 +1840,23 @@ class InMemoryOrchestrationBackend(stubs.TaskHubSidecarServiceServicer):
         if entity.pending_work:
             self._enqueue_entity(entity.instance_id)
 
-    def _is_active_lock_owner(self, lock: PendingLockRequest) -> bool:
-        instance = self._instances.get(lock.parent_instance_id)
-        return (instance is not None and instance.execution_identity is lock.parent_execution_identity
-                and not self._is_terminal_status(instance.status))
+    def _active_orchestration(self, instance_id: str) -> OrchestrationInstance | None:
+        instance = self._instances.get(instance_id)
+        if instance is not None and not self._is_terminal_status(instance.status):
+            return instance
+        return None
 
     def _can_grant_lock(self, pending: PendingLockRequest) -> bool:
         """Checks if all entities in the lock set are available for locking."""
         for entity_id in pending.lock_set:
             entity = self._entities[entity_id]
-            if (entity_id in self._entity_in_flight or entity.lock is not None
-                    or entity.pending_work[0] is not pending):
+            if entity_id in self._entity_in_flight:
+                return False
+            if entity.lock is not None:
+                # A re-request must be able to pass work already deferred by its own lock.
+                if entity.locked_by != pending.parent_instance_id:
+                    return False
+            elif entity.pending_work[0] is not pending:
                 return False
         return True
 
@@ -1862,7 +1867,7 @@ class InMemoryOrchestrationBackend(stubs.TaskHubSidecarServiceServicer):
         """
         for entity_id in pending.lock_set:
             entity = self._entities[entity_id]
-            entity.pending_work.pop(0)
+            entity.pending_work.remove(pending)
             entity.lock = pending
 
         parent = self._instances.get(pending.parent_instance_id)
@@ -1898,7 +1903,8 @@ class InMemoryOrchestrationBackend(stubs.TaskHubSidecarServiceServicer):
         """Attempts to grant any pending lock requests that can now be fulfilled."""
         still_pending: list[PendingLockRequest] = []
         for pending in self._pending_lock_requests:
-            if not self._is_active_lock_owner(pending):
+            parent = self._active_orchestration(pending.parent_instance_id)
+            if parent is None or parent.execution_identity is not pending.parent_execution_identity:
                 self._remove_lock_markers(pending)
             elif self._can_grant_lock(pending):
                 self._grant_lock(pending)
