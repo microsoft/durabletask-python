@@ -42,6 +42,9 @@ non-Task first yield scheduled its work and then failed later with an
 
 FIXED
 
+- Async gRPC clients now recreate SDK-owned channels after consecutive transport
+failures. A pending call or local cancellation does not reset the failure count,
+and a long-poll timeout does not trigger recovery. The failed call is not retried.
 - gRPC clients and workers now keep one cookie jar per client or worker and replay HTTP cookies
 set by the backend, such as a load balancer's session-affinity cookie, on later calls. The jar
 learns cookies from response headers and trailers, including a cookie that the backend sets only
@@ -51,7 +54,8 @@ each. Caller cookies are sent unchanged and take precedence. The SDK skips learn
 would take the combined Cookie value over 4096 bytes. Cookie storage stays bounded as paths and
 domains change, and domain cookies follow the channel's effective authority, including a TLS
 target-name override. Async client interceptors can still cancel a pending long poll and use
-either `read()` or async iteration on history streams. Caller-provided channels are unchanged.
+either `read()` or async iteration on history streams. Sync stream interceptors
+continue to receive both a `grpc.Call` and a `grpc.Future`. Caller-provided channels are unchanged.
 - gRPC workers can opt into stream recovery for unconfirmed activity, entity,
 and orchestration outcomes on backends that release deliveries on disconnect.
 See [worker stream recovery](docs/supported-patterns.md#grpc-worker-stream-recovery).

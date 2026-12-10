@@ -352,12 +352,12 @@ def test_caller_cookie_fields_share_the_budget_and_are_never_trimmed(extra_bytes
 
 @pytest.mark.parametrize("read", [next, lambda stream: stream.next()], ids=["next()", ".next()"])
 def test_caller_interceptor_gets_a_cancellable_grpc_call_that_learns_stream_cookies(server_factory, read):
-    call_checks: list[bool] = []
+    call_checks: list[tuple[bool, bool]] = []
 
     class CallerInterceptor(grpc.UnaryStreamClientInterceptor):
         def intercept_unary_stream(self, continuation, client_call_details, request):
             call = continuation(client_call_details, request)
-            call_checks.append(isinstance(call, grpc.Call))
+            call_checks.append((isinstance(call, grpc.Call), isinstance(call, grpc.Future)))
             return call
 
     address, servicer = server_factory([])
@@ -366,7 +366,7 @@ def test_caller_interceptor_gets_a_cancellable_grpc_call_that_learns_stream_cook
             grpc.insecure_channel(address), CallerInterceptor(), CookieInterceptor(address, secure=False)) as channel:
         stub = stubs.TaskHubSidecarServiceStub(channel)
         stream = stub.GetWorkItems(pb.GetWorkItemsRequest(), timeout=10)
-        assert call_checks == [True]
+        assert call_checks == [(True, True)]
         read(stream)
         stub.AbandonTaskActivityWorkItem(pb.AbandonActivityTaskRequest())
         stream.cancel()
@@ -419,6 +419,8 @@ def test_cookie_authority_follows_the_dial_target(target, options, expected):
     [("grpc.default_authority", b"site.example.test")],
     [("grpc.ssl_target_name_override", "site.example.test")],
     [("grpc.ssl_target_name_override", "other.example.test"), ("grpc.default_authority", "site.example.test")],
+    [("grpc.default_authority", "site.example.test"), ("grpc.default_authority", "other.example.test")],
+    [("grpc.ssl_target_name_override", "site.example.test"), ("grpc.ssl_target_name_override", "other.example.test")],
 ])
 def test_domain_cookies_replay_only_for_the_effective_authority(server_factory, options):
     address, servicer = server_factory([

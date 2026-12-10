@@ -1027,14 +1027,9 @@ class AsyncTaskHubGrpcClient:
             if resiliency_options is not None
             else GrpcClientResiliencyOptions()
         )
-        # Resiliency state must be initialised BEFORE the interceptor is
-        # constructed because the interceptor receives a bound reference to
-        # ``self._schedule_recreate``; any failure handled during construction
-        # of the underlying channel could otherwise observe a half-built
-        # client.
         self._closing = False
         self._recreate_lock = asyncio.Lock()
-        self._last_recreate_time = 0.0
+        self._last_recreate_time: float | None = None
         self._retired_channels: list[grpc.aio.Channel] = []
         self._retired_channel_close_tasks: set[asyncio.Task[None]] = set()
         self._recreate_task: asyncio.Task[None] | None = None
@@ -1043,29 +1038,13 @@ class AsyncTaskHubGrpcClient:
         # close / cooldown). Lets tests synchronise without polling and lets
         # ``close()`` await an in-flight recreate deterministically.
         self._recreate_done_event = asyncio.Event()
-        self._client_failure_tracker = FailureTracker(
-            threshold=self._resiliency_options.channel_recreate_failure_threshold,
-        )
-        self._resiliency_interceptor = AsyncClientResiliencyInterceptor(
-            self._client_failure_tracker,
-            self._schedule_recreate,
-        )
+        self._resiliency_interceptor: AsyncClientResiliencyInterceptor | None = None
         resolved_interceptors = (
             prepare_async_interceptors(metadata, interceptors) if channel is None else interceptors
         )
-        # Defensive copy so the caller cannot later mutate the list we hold and
-        # break the resiliency wiring on a subsequent channel recreate.
-        user_interceptors = (
-            list(resolved_interceptors)
-            if resolved_interceptors is not None
-            else None
-        )
-        self._interceptors = self._compose_interceptors(user_interceptors)
-        # What the SDK builds its own channels with: the interceptors above plus
-        # one cookie jar per client, shared by every channel it creates. The jar
-        # goes last so it also sees the metadata the others add, and it is never
-        # given to a caller-provided channel.
-        self._channel_interceptors: list[shared.AsyncClientInterceptor] = list(self._interceptors)
+        # User interceptors and the cookie jar survive channel replacement;
+        # the outer resiliency interceptor and its failure streak do not.
+        self._channel_interceptors = list(resolved_interceptors or ())
         if channel is None:
             self._channel_interceptors.extend(
                 create_async_cookie_interceptors(self._host_address, secure_channel, channel_options, self._logger))
@@ -1089,34 +1068,28 @@ class AsyncTaskHubGrpcClient:
         """Return whether this client emits Durable Task lifecycle spans."""
         return self._emit_trace_spans
 
-    def _compose_interceptors(
-            self,
-            user_interceptors: list[shared.AsyncClientInterceptor] | None,
-    ) -> list[shared.AsyncClientInterceptor]:
-        """Prepend the resiliency interceptor so user interceptors run after it."""
-        composed: list[shared.AsyncClientInterceptor] = [self._resiliency_interceptor]
-        if user_interceptors:
-            composed.extend(user_interceptors)
-        return composed
-
     def _get_stub(self) -> _AsyncTaskHubSidecarServiceStub:
         """Create the SDK-owned channel on the event loop that first uses it."""
         if self._closing:
             raise RuntimeError("The client is closed")
         if self._stub is None:
-            channel = shared.get_async_grpc_channel(
-                host_address=self._host_address,
-                secure_channel=self._secure_channel,
-                interceptors=self._channel_interceptors,
-                channel_options=self._channel_options,
-            )
-            stub = cast(
-                _AsyncTaskHubSidecarServiceStub,
-                stubs.TaskHubSidecarServiceStub(channel),
-            )
-            self._channel = channel
-            self._stub = stub
+            return self._install_channel()
         return self._stub
+
+    def _install_channel(self) -> _AsyncTaskHubSidecarServiceStub:
+        interceptor = AsyncClientResiliencyInterceptor(
+            self._resiliency_options.channel_recreate_failure_threshold, self._schedule_recreate, self._logger)
+        channel = shared.get_async_grpc_channel(
+            host_address=self._host_address,
+            secure_channel=self._secure_channel,
+            interceptors=[interceptor, *self._channel_interceptors],
+            channel_options=self._channel_options,
+        )
+        stub = cast(_AsyncTaskHubSidecarServiceStub, stubs.TaskHubSidecarServiceStub(channel))
+        self._channel = channel
+        self._stub = stub
+        self._resiliency_interceptor = interceptor
+        return stub
 
     async def close(self) -> None:
         """Closes the underlying gRPC channel.
@@ -1159,7 +1132,7 @@ class AsyncTaskHubGrpcClient:
     async def __aexit__(self, *args: object) -> None:
         await self.close()
 
-    def _schedule_recreate(self) -> None:
+    def _schedule_recreate(self, source: AsyncClientResiliencyInterceptor) -> None:
         """Schedule a fire-and-forget channel recreate on the event loop.
 
         Called from the resiliency interceptor when a unary RPC fails with a
@@ -1169,7 +1142,7 @@ class AsyncTaskHubGrpcClient:
         so ``done()`` is race-free; no extra lock is required.
         """
         try:
-            if self._closing:
+            if self._closing or source is not self._resiliency_interceptor:
                 return
             existing = self._recreate_task
             if existing is not None and not existing.done():
@@ -1194,20 +1167,14 @@ class AsyncTaskHubGrpcClient:
             if self._closing:
                 return
             now = time.monotonic()
-            if now - self._last_recreate_time < self._resiliency_options.min_recreate_interval_seconds:
+            if (self._last_recreate_time is not None
+                    and now - self._last_recreate_time < self._resiliency_options.min_recreate_interval_seconds):
                 return
             old_channel = self._channel
             if old_channel is None:
                 return
-            self._channel = shared.get_async_grpc_channel(
-                host_address=self._host_address,
-                secure_channel=self._secure_channel,
-                interceptors=self._channel_interceptors,
-                channel_options=self._channel_options,
-            )
-            self._stub = cast(_AsyncTaskHubSidecarServiceStub, stubs.TaskHubSidecarServiceStub(self._channel))
+            self._install_channel()
             self._last_recreate_time = now
-            self._client_failure_tracker.record_success()
             self._retired_channels.append(old_channel)
             close_task = asyncio.create_task(self._close_retired_channel(old_channel))
             self._retired_channel_close_tasks.add(close_task)

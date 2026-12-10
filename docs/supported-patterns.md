@@ -96,6 +96,20 @@ the durable instance; see the [async cancellation contract](async-orchestrators.
 Cancelling an asyncio await of a still-running executor thread does not abandon
 that thread's dispatch.
 
+## gRPC client channel recovery
+
+On SDK-owned channels, both clients count consecutive unary RPCs that finish
+with `UNAVAILABLE` or `DEADLINE_EXCEEDED`. A deadline on a wait for orchestration
+start or completion is an expected timeout, not a transport failure. Successful
+replies and other server statuses reset the streak. On the async client, a
+pending call or local cancellation neither increments nor resets it.
+
+By default, five consecutive transport failures trigger a background channel
+replacement, at most once every 30 seconds. Set the threshold or minimum interval
+with `GrpcClientResiliencyOptions`; a threshold of zero disables replacement.
+Recovery affects subsequent calls: it does not retry the failed operation or
+change its error. Caller-provided channels remain the caller's responsibility.
+
 ## gRPC worker stream recovery
 
 The worker receives work on a stream but reports completion and abandonment
