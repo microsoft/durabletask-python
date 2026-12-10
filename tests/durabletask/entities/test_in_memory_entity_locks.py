@@ -197,6 +197,25 @@ def test_unlock_cancels_pending_lock_request(backend: InMemoryOrchestrationBacke
         _receive_grant(backend, "next-owner")
 
 
+def test_pending_lock_request_can_be_granted_to_replacement(backend: InMemoryOrchestrationBackend):
+    backend.SignalEntity(pb.SignalEntityRequest(instanceId=ENTITY_ID, name="in-flight"), Mock())
+    batch = _dispatch(backend)
+    assert batch is not None and batch.entityRequestV2.instanceId == ENTITY_ID
+    _request_lock(backend, "owner")
+    backend.RaiseEvent(pb.RaiseEventRequest(instanceId="owner", name="stop"), Mock())
+    owner = _dispatch(backend)
+    assert owner is not None and owner.orchestratorRequest.instanceId == "owner"
+    _respond(backend, owner, pb.OrchestratorAction(
+        id=1, completeOrchestration=pb.CompleteOrchestrationAction(
+            orchestrationStatus=pb.ORCHESTRATION_STATUS_TERMINATED,
+        ),
+    ))
+
+    _respond(backend, _start(backend, "owner", replace=True))
+    backend.CompleteEntityTask(pb.EntityBatchResult(completionToken=batch.completionToken), Mock())
+    _receive_grant(backend, "owner")
+
+
 def test_replacement_reacquires_instance_lock_without_releasing_deferred_work(backend: InMemoryOrchestrationBackend):
     _request_lock(backend, "owner")
     owner = _receive_grant(backend, "owner")

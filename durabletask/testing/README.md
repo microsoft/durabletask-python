@@ -257,6 +257,10 @@ The in-memory backend is designed for testing and has some limitations compared 
 3. **No history streaming**: StreamInstanceHistory is not implemented
 4. **No recursive termination**: Recursive termination is not supported
 
+Entity locks and pending lock requests are keyed by orchestration instance ID,
+not execution. If an instance ID is reused, a pending request that was not
+canceled can grant a lock to the new execution.
+
 ### Best Practices
 
 1. **Use fixtures**: Create pytest fixtures to manage backend lifecycle

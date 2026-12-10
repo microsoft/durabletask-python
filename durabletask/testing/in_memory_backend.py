@@ -58,7 +58,6 @@ class OrchestrationInstance:
     dispatched_events: list[pb.HistoryEvent] = field(default_factory=_new_history_event_list)
     completion_token: int = 0
     tags: dict[str, str] | None = None
-    execution_identity: object = field(default_factory=object)
 
 
 @dataclass
@@ -77,7 +76,6 @@ class PendingLockRequest:
     """An orchestration lock request shared by the entity queues in its lock set."""
     critical_section_id: str
     parent_instance_id: str
-    parent_execution_identity: object
     lock_set: list[str]
 
 
@@ -243,8 +241,8 @@ class InMemoryOrchestrationBackend(stubs.TaskHubSidecarServiceServicer):
         instance_id = request.instanceId if request.instanceId else uuid.uuid4().hex
 
         with self._lock:
-            existing = self._instances.get(instance_id)
-            if existing is not None:
+            if instance_id in self._instances:
+                existing = self._instances[instance_id]
                 policy = request.orchestrationIdReusePolicy
                 replaceable = list(policy.replaceableStatus) if policy else []
 
@@ -303,8 +301,6 @@ class InMemoryOrchestrationBackend(stubs.TaskHubSidecarServiceServicer):
 
             self._instances[instance_id] = instance
             self._enqueue_orchestration(instance_id)
-            if existing is not None:
-                self._try_grant_pending_locks()
 
             self._logger.info(f"Created orchestration instance '{instance_id}' for '{request.name}'")
 
@@ -834,7 +830,6 @@ class InMemoryOrchestrationBackend(stubs.TaskHubSidecarServiceServicer):
                 # executionCompleted is the very last event when the
                 # orchestration reaches a terminal state.
                 if self._is_terminal_status(instance.status):
-                    self._try_grant_pending_locks()
                     instance.history.append(
                         helpers.new_execution_completed_event(
                             instance.status,
@@ -1510,7 +1505,6 @@ class InMemoryOrchestrationBackend(stubs.TaskHubSidecarServiceServicer):
 
             # Reset instance state
             instance.history.clear()
-            instance.execution_identity = object()
             instance.input = new_input
             instance.version = new_version
             instance.output = None
@@ -1537,7 +1531,6 @@ class InMemoryOrchestrationBackend(stubs.TaskHubSidecarServiceServicer):
             instance.pending_events.extend(new_arrivals)
 
             self._enqueue_orchestration(instance.instance_id)
-            self._try_grant_pending_locks()
 
     @staticmethod
     def _clone_history_event(event: pb.HistoryEvent) -> pb.HistoryEvent:
@@ -1782,7 +1775,6 @@ class InMemoryOrchestrationBackend(stubs.TaskHubSidecarServiceServicer):
                 pending = PendingLockRequest(
                     critical_section_id=lock_req.criticalSectionId,
                     parent_instance_id=parent_id,
-                    parent_execution_identity=instance.execution_identity,
                     lock_set=list(dict.fromkeys(lock_req.lockSet)),
                 )
                 self._try_grant_lock(pending)
@@ -1804,7 +1796,7 @@ class InMemoryOrchestrationBackend(stubs.TaskHubSidecarServiceServicer):
                         and lock.critical_section_id == unlock.criticalSectionId)
 
             for pending in self._pending_lock_requests[:]:
-                if pending.parent_execution_identity is instance.execution_identity and matches(pending):
+                if matches(pending):
                     self._pending_lock_requests.remove(pending)
                     self._remove_lock_markers(pending)
 
@@ -1903,8 +1895,7 @@ class InMemoryOrchestrationBackend(stubs.TaskHubSidecarServiceServicer):
         """Attempts to grant any pending lock requests that can now be fulfilled."""
         still_pending: list[PendingLockRequest] = []
         for pending in self._pending_lock_requests:
-            parent = self._active_orchestration(pending.parent_instance_id)
-            if parent is None or parent.execution_identity is not pending.parent_execution_identity:
+            if self._active_orchestration(pending.parent_instance_id) is None:
                 self._remove_lock_markers(pending)
             elif self._can_grant_lock(pending):
                 self._grant_lock(pending)
