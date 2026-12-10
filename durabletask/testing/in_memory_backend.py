@@ -8,6 +8,10 @@ This backend stores all orchestration state in memory and processes
 work items synchronously within the same process. It is designed for
 unit testing and integration testing scenarios where a sidecar process
 or external storage is not desired.
+
+Match observable production behavior, including shared quirks. Before changing
+or reviewing behavior, follow "Production Backend Parity" in the adjacent
+README.md.
 """
 
 import bisect

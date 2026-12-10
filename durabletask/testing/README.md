@@ -11,6 +11,19 @@ of the Durable Task backend that runs as a gRPC server. It's designed for
 testing scenarios where you want to test orchestrations without requiring a
 sidecar process or external storage.
 
+### Production Backend Parity
+
+The in-memory backend aims to match observable production behavior wherever
+possible. Before implementing or reviewing a behavior change, check how Azure
+Storage, MSSQL, and Durable Task Scheduler behave. When all three agree,
+preserve that behavior, including known defects or surprising edge cases.
+Don't make in-memory tests pass by assuming guarantees production doesn't
+provide.
+
+When the backends differ or parity isn't practical, document what the
+in-memory backend models, where it differs, and what callers should verify
+against their deployment backend.
+
 ### Features
 
 - **In-memory state storage**: All orchestration state is stored in memory
