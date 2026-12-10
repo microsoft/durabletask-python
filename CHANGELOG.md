@@ -44,7 +44,9 @@ FIXED
 
 - Async gRPC clients now recreate SDK-owned channels after consecutive transport
 failures. A pending call or local cancellation does not reset the failure count,
-and a long-poll timeout does not trigger recovery. The failed call is not retried.
+and a long-poll timeout does not trigger recovery. Active calls drain on the
+old channel; calls without a deadline may keep it open until cancelled or the
+client is closed. See [channel recovery](docs/supported-patterns.md#grpc-client-channel-recovery).
 - gRPC clients and workers now keep one cookie jar per client or worker and replay HTTP cookies
 set by the backend, such as a load balancer's session-affinity cookie, on later calls. The jar
 learns cookies from response headers and trailers, including a cookie that the backend sets only

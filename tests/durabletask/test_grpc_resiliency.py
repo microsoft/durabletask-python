@@ -2,6 +2,9 @@
 # Licensed under the MIT License.
 
 import asyncio
+import gc
+import weakref
+from contextvars import ContextVar
 from unittest.mock import Mock
 
 import grpc
@@ -228,6 +231,12 @@ async def async_sidecar():
 
         WaitForInstanceStart = WaitForInstanceCompletion = GetInstance
 
+        async def StreamInstanceHistory(self, request, context):
+            yield pb.HistoryChunk()
+            started.set()
+            await release.wait()
+            yield pb.HistoryChunk()
+
     server = grpc.aio.server()
     stubs.add_TaskHubSidecarServiceServicer_to_server(Sidecar(), server)
     port = server.add_insecure_port("127.0.0.1:0")
@@ -328,6 +337,79 @@ async def test_async_pending_then_locally_cancelled_long_poll_preserves_failure_
         assert client._recreate_task is None
         await _get_failure(client, grpc.StatusCode.UNAVAILABLE)
         await asyncio.wait_for(client._recreate_done_event.wait(), timeout=5)
+
+
+@pytest.mark.parametrize("operation", ["long_poll", "history", "before_dispatch"])
+@pytest.mark.parametrize("shutdown", [False, True], ids=["drain", "close"])
+async def test_async_channel_retirement_preserves_active_calls_until_explicit_close(
+        async_sidecar, monkeypatch, operation, shutdown):
+    address, started, release = async_sidecar
+    monkeypatch.setattr("durabletask.client._RETIRED_CHANNEL_CLOSE_DELAY_SECONDS", 0)
+    options = GrpcClientResiliencyOptions(channel_recreate_failure_threshold=1)
+
+    class HoldBeforeDispatch(grpc.aio.UnaryUnaryClientInterceptor):
+        async def intercept_unary_unary(self, continuation, client_call_details, request):
+            if request.instanceId == "before_dispatch":
+                started.set()
+                await release.wait()
+                request.instanceId = "OK"
+            return await continuation(client_call_details, request)
+
+    async with AsyncTaskHubGrpcClient(
+            host_address=address, resiliency_options=options, interceptors=[HoldBeforeDispatch()]) as client:
+        if operation == "history":
+            pending = asyncio.create_task(client.get_orchestration_history("instance"))
+        else:
+            instance = "before_dispatch" if operation == "before_dispatch" else "held-OK"
+            pending = asyncio.create_task(client.wait_for_orchestration_completion(instance, timeout=90))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        old = client._channel
+        close_old = Mock(wraps=old.close)
+        monkeypatch.setattr(old, "close", close_old)
+        await _get_failure(client, grpc.StatusCode.UNAVAILABLE)
+        await asyncio.wait_for(client._recreate_done_event.wait(), timeout=5)
+        assert client._channel is not old
+        assert await client.get_orchestration_state("OK") is None
+        close_old.assert_not_called()
+
+        if shutdown:
+            await asyncio.wait_for(client.close(), timeout=5)
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(pending, timeout=5)
+        else:
+            retiring = list(client._retired_channel_close_tasks)
+            release.set()
+            assert await asyncio.wait_for(pending, timeout=5) == ([] if operation == "history" else None)
+            await asyncio.wait_for(asyncio.gather(*retiring), timeout=5)
+        close_old.assert_called_once()
+
+
+@pytest.mark.parametrize("recreate", [False, True])
+async def test_idle_async_client_releases_request_context(async_sidecar, recreate):
+    class RequestState:
+        pass
+
+    address, _, _ = async_sidecar
+    request_context = ContextVar("request_context")
+    options = GrpcClientResiliencyOptions(channel_recreate_failure_threshold=1)
+    async with AsyncTaskHubGrpcClient(host_address=address, resiliency_options=options) as client:
+        state = RequestState()
+        reference = weakref.ref(state)
+        token = request_context.set(state)
+        try:
+            if recreate:
+                await _get_failure(client, grpc.StatusCode.UNAVAILABLE)
+                await asyncio.wait_for(client._recreate_done_event.wait(), timeout=5)
+            else:
+                assert await client.get_orchestration_state("OK") is None
+        finally:
+            request_context.reset(token)
+        del state
+        # Allow completion callbacks to run before checking the idle client.
+        for _ in range(3):
+            await asyncio.sleep(0)
+        gc.collect()
+        assert reference() is None
 
 
 @pytest.mark.parametrize("late_status", ["OK", "UNAVAILABLE"])

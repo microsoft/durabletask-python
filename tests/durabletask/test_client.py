@@ -1208,7 +1208,7 @@ async def test_async_client_close_closes_retired_channels_immediately():
     cleanup_started = asyncio.Event()
     release_cleanup = asyncio.Event()
 
-    async def blocked_close_retired_channel(self, channel):
+    async def blocked_close_retired_channel(self, channel, usage):
         cleanup_started.set()
         await release_cleanup.wait()
         await channel.close()

@@ -27,7 +27,8 @@ FIXED
 
 - With the corresponding core SDK, `AsyncDurableTaskSchedulerClient` now
 recreates its SDK-owned channel after consecutive transport failures without
-retrying the failed call or replacing a caller-provided channel.
+retrying the failed call or interrupting other active RPCs. See
+[channel recovery](../docs/supported-patterns.md#grpc-client-channel-recovery).
 - With the corresponding core SDK, Scheduler clients and workers replay backend affinity
 cookies on SDK-created channels. Caller cookies take precedence and count toward the
 4 KiB cookie replay limit. Cookie storage remains bounded under churn, and cookies follow

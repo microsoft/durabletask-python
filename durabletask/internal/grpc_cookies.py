@@ -189,8 +189,13 @@ class _LearningStream:
         self._finished = False
 
     def __getattr__(self, name: str) -> Any:
-        # cancel(), done(), add_done_callback() and the rest go to the real call.
         return getattr(self._call, name)
+
+    def add_done_callback(self, callback: Callable[["_LearningStream"], None]) -> None:
+        def completed(_: object) -> None:
+            callback(self)
+
+        self._call.add_done_callback(completed)
 
     def __iter__(self) -> "_LearningStream":
         return self

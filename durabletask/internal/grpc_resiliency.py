@@ -196,6 +196,13 @@ class AsyncClientResiliencyInterceptor(grpc.aio.UnaryUnaryClientInterceptor):
         self._outcomes.append((method, outcome))
         if self._observer is None or self._observer.done():
             self._observer = asyncio.create_task(self._observe_completed())
+            self._observer.add_done_callback(self._observer_done)
+
+    def _observer_done(self, observer: asyncio.Task[None]) -> None:
+        if self._observer is observer:
+            self._observer = None
+        if not observer.cancelled() and (error := observer.exception()) is not None:
+            self._logger.error("Could not record a completed gRPC call", exc_info=error)
 
     async def _observe_completed(self) -> None:
         while self._outcomes:

@@ -396,6 +396,26 @@ def test_stream_that_aborts_does_not_block_the_channel(server_factory):
     assert servicer.seen["Abandon"] == ["ARRAffinity=node-b"]
 
 
+def test_stream_done_callbacks_receive_the_registered_future(server_factory):
+    address, servicer = server_factory([])
+    callbacks = []
+    notified = threading.Event()
+
+    def completed(stream):
+        callbacks.append(stream)
+        notified.set()
+
+    with _channel(address, CookieInterceptor(address, secure=False)) as channel:
+        stream = stubs.TaskHubSidecarServiceStub(channel).GetWorkItems(pb.GetWorkItemsRequest(), timeout=5)
+        next(stream)
+        stream.add_done_callback(completed)
+        servicer.stop_stream.set()
+        assert list(stream) == []
+        assert notified.wait(timeout=5)
+        stream.add_done_callback(completed)
+        assert len(callbacks) == 2 and all(seen is stream for seen in callbacks)
+
+
 @pytest.mark.parametrize("target, options, expected", [
     ("example.azurewebsites.net:443", [], "example.azurewebsites.net:443"),
     ("dns:///example.azurewebsites.net:443", [], "example.azurewebsites.net:443"),
