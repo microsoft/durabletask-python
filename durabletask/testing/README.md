@@ -271,8 +271,16 @@ The in-memory backend is designed for testing and has some limitations compared 
 4. **No recursive termination**: Recursive termination is not supported
 
 Entity locks and pending lock requests are keyed by orchestration instance ID,
-not execution. If an instance ID is reused, a pending request that was not
-canceled can grant a lock to the new execution.
+not execution. If an instance ID is reused, a pending request can grant a lock
+to the new execution, and a delayed unlock from an older critical section can
+release the lock held by that same instance ID.
+
+Like Azure Storage and MSSQL, the in-memory backend ignores an unlock when
+the sender does not currently own the target entity. It does not cancel a
+pending acquisition. Durable Task Scheduler may instead defer such an unlock
+behind the pending request when a different instance holds the target entity.
+Do not rely on an early unlock to cancel an acquisition; verify release timing
+against your deployment backend.
 
 ### Best Practices
 

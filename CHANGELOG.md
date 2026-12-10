@@ -42,10 +42,11 @@ non-Task first yield scheduled its work and then failed later with an
 
 FIXED
 
-- The in-memory test backend now defers non-owner entity calls and signals
-until a lock is released. Locks are owned by orchestration instance ID: a
-restarted instance can reacquire its existing lock, and cleanup preserves
-locks whose owner is still active.
+- The in-memory test backend now acquires entity locks in lock-set order
+and defers non-owner calls and signals until the target lock is released.
+Locks are owned by orchestration instance ID: a restarted instance can
+reacquire its existing lock, and cleanup preserves locks whose owner is
+still active.
 - gRPC workers can opt into stream recovery for unconfirmed activity, entity,
 and orchestration outcomes on backends that release deliveries on disconnect.
 See [worker stream recovery](docs/supported-patterns.md#grpc-worker-stream-recovery).
