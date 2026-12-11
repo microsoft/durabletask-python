@@ -40,8 +40,32 @@ Previously a bare first `yield` left the instance pending indefinitely, and a
 non-Task first yield scheduled its work and then failed later with an
 `AttributeError`.
 
+- `RetryPolicy.max_retry_interval` now defaults to one hour or
+`first_retry_interval`, whichever is longer, so exponential backoff no longer
+grows without bound by default. Pass `max_retry_interval=None` to keep
+uncapped delays.
+
+> [!WARNING]
+> **Replay-affecting default change:** In-flight retries whose policy omits
+> `max_retry_interval` and whose next delay exceeded the new cap can replay
+> differently. Already-scheduled retry timers keep their recorded fire time.
+> Retry delays longer than the worker's `maximum_timer_interval` (three days by
+> default) are split into multiple timers. When the capped delay needs fewer
+> parts than were recorded, the retry runs early after its last part fires, or
+> replay fails with `NonDeterminismError` if an extra part was already recorded.
+> `DurableTaskSchedulerWorker` does not split timers. Orchestration code that
+> branches on `RetryPolicy.max_retry_interval` also sees the new value during
+> replay, on any worker. Drain affected instances on the previous SDK, or set
+> `max_retry_interval=None` on those policies before upgrading. The mismatch
+> also applies in reverse, so don't let previous-SDK and upgraded workers process
+> the same affected instances during a rolling deployment or rollback: keep
+> explicit `None` on both versions throughout that window, or run the versions
+> in separate task hubs.
+
 FIXED
 
+- Exponential backoff that exceeds `max_retry_interval` no longer fails the
+orchestration with `OverflowError`; the retry continues at the configured cap.
 - gRPC clients and workers now keep one cookie jar per client or worker and replay HTTP cookies
 set by the backend, such as a load balancer's session-affinity cookie, on later calls. The jar
 learns cookies from response headers and trailers, including a cookie that the backend sets only
