@@ -344,7 +344,6 @@ async def test_async_pending_then_locally_cancelled_long_poll_preserves_failure_
 async def test_async_channel_retirement_preserves_active_calls_until_explicit_close(
         async_sidecar, monkeypatch, operation, shutdown):
     address, started, release = async_sidecar
-    monkeypatch.setattr("durabletask.client._RETIRED_CHANNEL_CLOSE_DELAY_SECONDS", 0)
     options = GrpcClientResiliencyOptions(channel_recreate_failure_threshold=1)
 
     class HoldBeforeDispatch(grpc.aio.UnaryUnaryClientInterceptor):

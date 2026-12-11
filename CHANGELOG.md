@@ -56,8 +56,7 @@ each. Caller cookies are sent unchanged and take precedence. The SDK skips learn
 would take the combined Cookie value over 4096 bytes. Cookie storage stays bounded as paths and
 domains change, and domain cookies follow the channel's effective authority, including a TLS
 target-name override. Async client interceptors can still cancel a pending long poll and use
-either `read()` or async iteration on history streams. Sync stream interceptors
-continue to receive both a `grpc.Call` and a `grpc.Future`. Caller-provided channels are unchanged.
+either `read()` or async iteration on history streams. Caller-provided channels are unchanged.
 - gRPC workers can opt into stream recovery for unconfirmed activity, entity,
 and orchestration outcomes on backends that release deliveries on disconnect.
 See [worker stream recovery](docs/supported-patterns.md#grpc-worker-stream-recovery).
