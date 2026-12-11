@@ -195,28 +195,29 @@ def get_default_host_address() -> str:
     return "localhost:4001"
 
 
+def resolve_target(host_address: str | None, secure_channel: bool) -> tuple[str, bool]:
+    """Return the dial target and TLS flag, honoring a protocol prefix on the address."""
+    if host_address is None:
+        host_address = get_default_host_address()
+
+    for protocol in SECURE_PROTOCOLS:
+        if host_address.lower().startswith(protocol):
+            return host_address[len(protocol):], True
+
+    for protocol in INSECURE_PROTOCOLS:
+        if host_address.lower().startswith(protocol):
+            return host_address[len(protocol):], False
+
+    return host_address, secure_channel
+
+
 def get_grpc_channel(
         host_address: str | None,
         secure_channel: bool = False,
         interceptors: Sequence[ClientInterceptor] | None = None,
         channel_options: GrpcChannelOptions | None = None) -> grpc.Channel:
 
-    if host_address is None:
-        host_address = get_default_host_address()
-
-    for protocol in SECURE_PROTOCOLS:
-        if host_address.lower().startswith(protocol):
-            secure_channel = True
-            # remove the protocol from the host name
-            host_address = host_address[len(protocol):]
-            break
-
-    for protocol in INSECURE_PROTOCOLS:
-        if host_address.lower().startswith(protocol):
-            secure_channel = False
-            # remove the protocol from the host name
-            host_address = host_address[len(protocol):]
-            break
+    host_address, secure_channel = resolve_target(host_address, secure_channel)
 
     # Create the base channel
     options = channel_options.to_grpc_options() if channel_options is not None else None
@@ -247,20 +248,7 @@ def get_async_grpc_channel(
         interceptors: Sequence[AsyncClientInterceptor] | None = None,
         channel_options: GrpcChannelOptions | None = None) -> grpc.aio.Channel:
 
-    if host_address is None:
-        host_address = get_default_host_address()
-
-    for protocol in SECURE_PROTOCOLS:
-        if host_address.lower().startswith(protocol):
-            secure_channel = True
-            host_address = host_address[len(protocol):]
-            break
-
-    for protocol in INSECURE_PROTOCOLS:
-        if host_address.lower().startswith(protocol):
-            secure_channel = False
-            host_address = host_address[len(protocol):]
-            break
+    host_address, secure_channel = resolve_target(host_address, secure_channel)
 
     options = channel_options.to_grpc_options() if channel_options is not None else None
 

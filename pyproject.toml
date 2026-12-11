@@ -113,6 +113,7 @@ filterwarnings = [
 ]
 markers = [
     "azurite: tests that require Azurite (local Azure Storage emulator)",
+    "dts: tests that require the DTS emulator",
     "functions_e2e: end-to-end tests that require the Azure Functions Core Tools (func) and Azurite",
 ]
 

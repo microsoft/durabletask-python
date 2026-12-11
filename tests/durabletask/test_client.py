@@ -29,6 +29,11 @@ from durabletask.grpc_options import (
 from durabletask.payload.store import LargePayloadStorageOptions, PayloadStore
 from durabletask.worker import TaskHubGrpcWorker
 
+from durabletask.internal.grpc_cookies import (
+    CookieInterceptor,
+    _AsyncStreamCookieInterceptor,  # pyright: ignore[reportPrivateUsage]
+    _AsyncUnaryCookieInterceptor,  # pyright: ignore[reportPrivateUsage]
+)
 from durabletask.internal.grpc_interceptor import (
     DefaultAsyncClientInterceptorImpl,
     DefaultClientInterceptorImpl,
@@ -578,9 +583,14 @@ async def test_async_client_creates_with_defaults():
         mock_channel.return_value = MagicMock()
         client = AsyncTaskHubGrpcClient()
         client._get_stub()
-        mock_channel.assert_called_once_with(
-            get_default_host_address(),
-            interceptors=[client._resiliency_interceptor])
+        mock_channel.assert_called_once()
+        args, kwargs = mock_channel.call_args
+        assert args == (get_default_host_address(),)
+        interceptors = kwargs['interceptors']
+        # Resiliency first; the cookie interceptors (one per call arity) are innermost.
+        assert interceptors[0] is client._resiliency_interceptor
+        assert [type(i) for i in interceptors[1:]] == [
+            _AsyncUnaryCookieInterceptor, _AsyncStreamCookieInterceptor]
 
 
 @pytest.mark.asyncio
@@ -595,10 +605,13 @@ async def test_async_client_creates_with_metadata():
         assert args[0] == HOST_ADDRESS
         interceptors = kwargs.get('interceptors')
         assert interceptors is not None
-        # Resiliency interceptor is prepended, followed by the metadata interceptor.
-        assert len(interceptors) == 2
+        # Resiliency interceptor is prepended, followed by the metadata interceptor
+        # and then the cookie interceptors, which stay innermost.
+        assert len(interceptors) == 4
         assert interceptors[0] is client._resiliency_interceptor
         assert isinstance(interceptors[1], DefaultAsyncClientInterceptorImpl)
+        assert [type(i) for i in interceptors[2:]] == [
+            _AsyncUnaryCookieInterceptor, _AsyncStreamCookieInterceptor]
 
 
 def test_async_client_defers_channel_until_async_use():
@@ -711,10 +724,14 @@ def test_sync_client_recreates_sdk_owned_channel_with_original_transport_inputs(
         assert client._recreate_done_event.wait(timeout=5.0)
         client.get_orchestration_state("abc")
 
+    # The cookie interceptor goes last and the same one is reused on recreation,
+    # so the jar survives a new channel.
+    cookies = client._channel_interceptors[-1]
+    assert isinstance(cookies, CookieInterceptor)
     expected_channel_call = call(
         host_address=host_address,
         secure_channel=True,
-        interceptors=[client._resiliency_interceptor, *interceptors],
+        interceptors=[client._resiliency_interceptor, *interceptors, cookies],
         channel_options=channel_options,
     )
     assert mock_get_channel.call_args_list == [
@@ -1065,10 +1082,12 @@ def test_sync_client_recreate_cooldown_prevents_immediate_repeated_recreation():
         await_sync_recreate(client)
         assert client._channel is third_channel
 
+    cookies = client._channel_interceptors[-1]
+    assert isinstance(cookies, CookieInterceptor)
     expected_channel_call = call(
         host_address=HOST_ADDRESS,
         secure_channel=False,
-        interceptors=[client._resiliency_interceptor],
+        interceptors=[client._resiliency_interceptor, cookies],
         channel_options=None,
     )
     assert mock_get_channel.call_args_list == [
@@ -1178,10 +1197,12 @@ async def test_async_client_recreates_sdk_owned_channel_with_original_transport_
         finally:
             await client.close()
 
+    cookies = client._channel_interceptors[-2:]
+    assert [type(i) for i in cookies] == [_AsyncUnaryCookieInterceptor, _AsyncStreamCookieInterceptor]
     expected_channel_call = call(
         host_address=host_address,
         secure_channel=True,
-        interceptors=[client._resiliency_interceptor, *interceptors],
+        interceptors=[client._resiliency_interceptor, *interceptors, *cookies],
         channel_options=channel_options,
     )
     assert mock_get_channel.call_args_list == [
