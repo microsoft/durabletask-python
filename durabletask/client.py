@@ -6,7 +6,9 @@ import logging
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterable, Iterable, Sequence
+from collections.abc import Generator, Iterable, Sequence
+from contextlib import contextmanager
+from contextvars import Context
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import Enum
@@ -306,9 +308,7 @@ def new_purge_instances_result(response: pb.PurgeInstancesResponse) -> PurgeInst
     return PurgeInstancesResult(response.deletedInstanceCount, is_complete)
 
 
-# Grace period before a retired SDK-owned channel is force-closed. Long enough
-# for in-flight unary RPCs to drain on their own, short enough that recreate
-# storms don't pile up dozens of half-closed channels.
+# Grace period before a retired synchronous client channel is force-closed.
 _RETIRED_CHANNEL_CLOSE_DELAY_SECONDS = 30.0
 
 
@@ -383,7 +383,9 @@ class _AsyncTaskHubSidecarServiceStub(Protocol):
     async def GetInstance(self, request: pb.GetInstanceRequest) -> pb.GetInstanceResponse:
         ...
 
-    def StreamInstanceHistory(self, request: pb.StreamInstanceHistoryRequest) -> AsyncIterable[pb.HistoryChunk]:
+    def StreamInstanceHistory(
+            self, request: pb.StreamInstanceHistoryRequest,
+    ) -> grpc.aio.UnaryStreamCall[pb.StreamInstanceHistoryRequest, pb.HistoryChunk]:
         ...
 
     async def ListInstanceIds(self, request: pb.ListInstanceIdsRequest) -> pb.ListInstanceIdsResponse:
@@ -995,6 +997,17 @@ class TaskHubGrpcClient:
         return CleanEntityStorageResult(empty_entities_removed, orphaned_locks_released)
 
 
+@dataclass(slots=True)
+class _AsyncChannelUsage:
+    calls: int = 0
+    drained: asyncio.Event | None = None
+
+    async def wait_for_idle(self) -> None:
+        if self.calls:
+            self.drained = asyncio.Event()
+            await self.drained.wait()
+
+
 class AsyncTaskHubGrpcClient:
     """Async version of TaskHubGrpcClient using grpc.aio for asyncio-based applications."""
 
@@ -1027,15 +1040,11 @@ class AsyncTaskHubGrpcClient:
             if resiliency_options is not None
             else GrpcClientResiliencyOptions()
         )
-        # Resiliency state must be initialised BEFORE the interceptor is
-        # constructed because the interceptor receives a bound reference to
-        # ``self._schedule_recreate``; any failure handled during construction
-        # of the underlying channel could otherwise observe a half-built
-        # client.
         self._closing = False
         self._recreate_lock = asyncio.Lock()
-        self._last_recreate_time = 0.0
+        self._last_recreate_time: float | None = None
         self._retired_channels: list[grpc.aio.Channel] = []
+        self._active_streams: set[grpc.aio.Call] = set()
         self._retired_channel_close_tasks: set[asyncio.Task[None]] = set()
         self._recreate_task: asyncio.Task[None] | None = None
         # Test seam: set after each fire-and-forget recreate attempt finishes
@@ -1043,29 +1052,14 @@ class AsyncTaskHubGrpcClient:
         # close / cooldown). Lets tests synchronise without polling and lets
         # ``close()`` await an in-flight recreate deterministically.
         self._recreate_done_event = asyncio.Event()
-        self._client_failure_tracker = FailureTracker(
-            threshold=self._resiliency_options.channel_recreate_failure_threshold,
-        )
-        self._resiliency_interceptor = AsyncClientResiliencyInterceptor(
-            self._client_failure_tracker,
-            self._schedule_recreate,
-        )
+        self._resiliency_interceptor: AsyncClientResiliencyInterceptor | None = None
+        self._channel_usage = _AsyncChannelUsage()
         resolved_interceptors = (
             prepare_async_interceptors(metadata, interceptors) if channel is None else interceptors
         )
-        # Defensive copy so the caller cannot later mutate the list we hold and
-        # break the resiliency wiring on a subsequent channel recreate.
-        user_interceptors = (
-            list(resolved_interceptors)
-            if resolved_interceptors is not None
-            else None
-        )
-        self._interceptors = self._compose_interceptors(user_interceptors)
-        # What the SDK builds its own channels with: the interceptors above plus
-        # one cookie jar per client, shared by every channel it creates. The jar
-        # goes last so it also sees the metadata the others add, and it is never
-        # given to a caller-provided channel.
-        self._channel_interceptors: list[shared.AsyncClientInterceptor] = list(self._interceptors)
+        # User interceptors and the cookie jar survive channel replacement;
+        # the outer resiliency interceptor and its failure streak do not.
+        self._channel_interceptors = list(resolved_interceptors or ())
         if channel is None:
             self._channel_interceptors.extend(
                 create_async_cookie_interceptors(self._host_address, secure_channel, channel_options, self._logger))
@@ -1089,34 +1083,43 @@ class AsyncTaskHubGrpcClient:
         """Return whether this client emits Durable Task lifecycle spans."""
         return self._emit_trace_spans
 
-    def _compose_interceptors(
-            self,
-            user_interceptors: list[shared.AsyncClientInterceptor] | None,
-    ) -> list[shared.AsyncClientInterceptor]:
-        """Prepend the resiliency interceptor so user interceptors run after it."""
-        composed: list[shared.AsyncClientInterceptor] = [self._resiliency_interceptor]
-        if user_interceptors:
-            composed.extend(user_interceptors)
-        return composed
-
     def _get_stub(self) -> _AsyncTaskHubSidecarServiceStub:
         """Create the SDK-owned channel on the event loop that first uses it."""
         if self._closing:
             raise RuntimeError("The client is closed")
         if self._stub is None:
-            channel = shared.get_async_grpc_channel(
-                host_address=self._host_address,
-                secure_channel=self._secure_channel,
-                interceptors=self._channel_interceptors,
-                channel_options=self._channel_options,
-            )
-            stub = cast(
-                _AsyncTaskHubSidecarServiceStub,
-                stubs.TaskHubSidecarServiceStub(channel),
-            )
-            self._channel = channel
-            self._stub = stub
+            return self._install_channel()
         return self._stub
+
+    def _install_channel(self) -> _AsyncTaskHubSidecarServiceStub:
+        interceptor = AsyncClientResiliencyInterceptor(
+            self._resiliency_options.channel_recreate_failure_threshold, self._schedule_recreate, self._logger)
+        channel = shared.get_async_grpc_channel(
+            host_address=self._host_address,
+            secure_channel=self._secure_channel,
+            interceptors=[interceptor, *self._channel_interceptors],
+            channel_options=self._channel_options,
+        )
+        stub = cast(_AsyncTaskHubSidecarServiceStub, stubs.TaskHubSidecarServiceStub(channel))
+        self._channel = channel
+        self._stub = stub
+        self._channel_usage = _AsyncChannelUsage()
+        self._resiliency_interceptor = interceptor
+        return stub
+
+    @contextmanager
+    def _use_stub(self) -> Generator[_AsyncTaskHubSidecarServiceStub, None, None]:
+        # Take ownership before a caller interceptor can suspend, and keep it
+        # through the response (including the last read of a history stream).
+        stub = self._get_stub()
+        usage = self._channel_usage
+        usage.calls += 1
+        try:
+            yield stub
+        finally:
+            usage.calls -= 1
+            if not usage.calls and usage.drained is not None:
+                usage.drained.set()
 
     async def close(self) -> None:
         """Closes the underlying gRPC channel.
@@ -1130,6 +1133,10 @@ class AsyncTaskHubGrpcClient:
             # Signal early so any in-flight recreate task bails out of
             # ``_maybe_recreate_channel`` before we tear the channel down.
             self._closing = True
+            # Older grpc.aio versions miss streaming calls between reads when
+            # closing a channel. Cancel them explicitly on shutdown, not rotation.
+            for stream in self._active_streams:
+                stream.cancel()
             recreate_task = self._recreate_task
             if recreate_task is not None and not recreate_task.done():
                 try:
@@ -1159,7 +1166,7 @@ class AsyncTaskHubGrpcClient:
     async def __aexit__(self, *args: object) -> None:
         await self.close()
 
-    def _schedule_recreate(self) -> None:
+    def _schedule_recreate(self, source: AsyncClientResiliencyInterceptor) -> None:
         """Schedule a fire-and-forget channel recreate on the event loop.
 
         Called from the resiliency interceptor when a unary RPC fails with a
@@ -1169,13 +1176,15 @@ class AsyncTaskHubGrpcClient:
         so ``done()`` is race-free; no extra lock is required.
         """
         try:
-            if self._closing:
+            if self._closing or source is not self._resiliency_interceptor:
                 return
             existing = self._recreate_task
             if existing is not None and not existing.done():
                 return
             self._recreate_done_event.clear()
-            self._recreate_task = asyncio.create_task(self._run_recreate())
+            # Channel housekeeping can outlive the triggering request, including
+            # while an unrelated long poll is draining. Don't retain its context.
+            self._recreate_task = asyncio.create_task(self._run_recreate(), context=Context())
         except Exception:
             self._logger.exception("Failed to schedule channel recreate")
 
@@ -1194,28 +1203,23 @@ class AsyncTaskHubGrpcClient:
             if self._closing:
                 return
             now = time.monotonic()
-            if now - self._last_recreate_time < self._resiliency_options.min_recreate_interval_seconds:
+            if (self._last_recreate_time is not None
+                    and now - self._last_recreate_time < self._resiliency_options.min_recreate_interval_seconds):
                 return
             old_channel = self._channel
             if old_channel is None:
                 return
-            self._channel = shared.get_async_grpc_channel(
-                host_address=self._host_address,
-                secure_channel=self._secure_channel,
-                interceptors=self._channel_interceptors,
-                channel_options=self._channel_options,
-            )
-            self._stub = cast(_AsyncTaskHubSidecarServiceStub, stubs.TaskHubSidecarServiceStub(self._channel))
+            old_usage = self._channel_usage
+            self._install_channel()
             self._last_recreate_time = now
-            self._client_failure_tracker.record_success()
             self._retired_channels.append(old_channel)
-            close_task = asyncio.create_task(self._close_retired_channel(old_channel))
+            close_task = asyncio.create_task(self._close_retired_channel(old_channel, old_usage))
             self._retired_channel_close_tasks.add(close_task)
             close_task.add_done_callback(self._retired_channel_close_tasks.discard)
 
-    async def _close_retired_channel(self, channel: grpc.aio.Channel) -> None:
+    async def _close_retired_channel(self, channel: grpc.aio.Channel, usage: _AsyncChannelUsage) -> None:
         try:
-            await asyncio.sleep(_RETIRED_CHANNEL_CLOSE_DELAY_SECONDS)
+            await usage.wait_for_idle()
             await channel.close()
         finally:
             async with self._recreate_lock:
@@ -1263,13 +1267,15 @@ class AsyncTaskHubGrpcClient:
                     await payload_helpers.externalize_payloads_async(
                         req, self._payload_store, instance_id=req.instanceId,
                     )
-                res: pb.CreateInstanceResponse = await self._get_stub().StartInstance(req)
+                with self._use_stub() as stub:
+                    res: pb.CreateInstanceResponse = await stub.StartInstance(req)
                 return res.instanceId
 
     async def get_orchestration_state(self, instance_id: str, *,
                                       fetch_payloads: bool = True) -> OrchestrationState | None:
         req = pb.GetInstanceRequest(instanceId=instance_id, getInputsAndOutputs=fetch_payloads)
-        res: pb.GetInstanceResponse = await self._get_stub().GetInstance(req)
+        with self._use_stub() as stub:
+            res: pb.GetInstanceResponse = await stub.GetInstance(req)
         if self._payload_store is not None and res.exists:
             await payload_helpers.deexternalize_payloads_async(res, self._payload_store)
         return new_orchestration_state(req.instanceId, res, self._data_converter)
@@ -1284,8 +1290,15 @@ class AsyncTaskHubGrpcClient:
             forWorkItemProcessing=for_work_item_processing,
         )
         self._logger.info(f"Retrieving history for instance '{instance_id}'.")
-        stream = self._get_stub().StreamInstanceHistory(req)
-        return await history_helpers.collect_history_events_async(stream, self._payload_store)
+        with self._use_stub() as stub:
+            stream = stub.StreamInstanceHistory(req)
+            if self._owns_channel:
+                self._active_streams.add(stream)
+            try:
+                return await history_helpers.collect_history_events_async(stream, self._payload_store)
+            finally:
+                if self._owns_channel:
+                    self._active_streams.discard(stream)
 
     async def list_instance_ids(self,
                                 runtime_status: list[OrchestrationStatus] | None = None,
@@ -1308,7 +1321,8 @@ class AsyncTaskHubGrpcClient:
             f"page_size={page_size}, "
             f"continuation_token={continuation_token}"
         )
-        resp: pb.ListInstanceIdsResponse = await self._get_stub().ListInstanceIds(req)
+        with self._use_stub() as stub:
+            resp: pb.ListInstanceIdsResponse = await stub.ListInstanceIds(req)
         next_token = resp.lastInstanceKey.value if resp.HasField("lastInstanceKey") else None
         return Page(items=list(resp.instanceIds), continuation_token=next_token)
 
@@ -1325,7 +1339,8 @@ class AsyncTaskHubGrpcClient:
 
         while True:
             req = build_query_instances_req(orchestration_query, _continuation_token)
-            resp: pb.QueryInstancesResponse = await self._get_stub().QueryInstances(req)
+            with self._use_stub() as stub:
+                resp: pb.QueryInstancesResponse = await stub.QueryInstances(req)
             if self._payload_store is not None:
                 await payload_helpers.deexternalize_payloads_async(resp, self._payload_store)
             states += [parse_orchestration_state(res, self._data_converter) for res in resp.orchestrationState]
@@ -1342,10 +1357,8 @@ class AsyncTaskHubGrpcClient:
         req = pb.GetInstanceRequest(instanceId=instance_id, getInputsAndOutputs=fetch_payloads)
         try:
             self._logger.info(f"Waiting up to {timeout}s for instance '{instance_id}' to start.")
-            res: pb.GetInstanceResponse = await self._get_stub().WaitForInstanceStart(
-                req,
-                timeout=timeout,
-            )
+            with self._use_stub() as stub:
+                res: pb.GetInstanceResponse = await stub.WaitForInstanceStart(req, timeout=timeout)
             if self._payload_store is not None and res.exists:
                 await payload_helpers.deexternalize_payloads_async(res, self._payload_store)
             return new_orchestration_state(req.instanceId, res, self._data_converter)
@@ -1361,10 +1374,8 @@ class AsyncTaskHubGrpcClient:
         req = pb.GetInstanceRequest(instanceId=instance_id, getInputsAndOutputs=fetch_payloads)
         try:
             self._logger.info(f"Waiting {timeout}s for instance '{instance_id}' to complete.")
-            res: pb.GetInstanceResponse = await self._get_stub().WaitForInstanceCompletion(
-                req,
-                timeout=timeout,
-            )
+            with self._use_stub() as stub:
+                res: pb.GetInstanceResponse = await stub.WaitForInstanceCompletion(req, timeout=timeout)
             if self._payload_store is not None and res.exists:
                 await payload_helpers.deexternalize_payloads_async(res, self._payload_store)
             state = new_orchestration_state(req.instanceId, res, self._data_converter)
@@ -1386,7 +1397,8 @@ class AsyncTaskHubGrpcClient:
                     await payload_helpers.externalize_payloads_async(
                         req, self._payload_store, instance_id=instance_id,
                     )
-                await self._get_stub().RaiseEvent(req)
+                with self._use_stub() as stub:
+                    await stub.RaiseEvent(req)
 
     async def terminate_orchestration(self, instance_id: str, *,
                                       output: Any | None = None,
@@ -1398,7 +1410,8 @@ class AsyncTaskHubGrpcClient:
             await payload_helpers.externalize_payloads_async(
                 req, self._payload_store, instance_id=instance_id,
             )
-        await self._get_stub().TerminateInstance(req)
+        with self._use_stub() as stub:
+            await stub.TerminateInstance(req)
 
     async def suspend_orchestration(self, instance_id: str, *,
                                     reason: str | None = None) -> None:
@@ -1407,7 +1420,8 @@ class AsyncTaskHubGrpcClient:
             reason=helpers.get_string_value(reason),
         )
         self._logger.info(f"Suspending instance '{instance_id}'.")
-        await self._get_stub().SuspendInstance(req)
+        with self._use_stub() as stub:
+            await stub.SuspendInstance(req)
 
     async def resume_orchestration(self, instance_id: str, *,
                                    reason: str | None = None) -> None:
@@ -1416,7 +1430,8 @@ class AsyncTaskHubGrpcClient:
             reason=helpers.get_string_value(reason),
         )
         self._logger.info(f"Resuming instance '{instance_id}'.")
-        await self._get_stub().ResumeInstance(req)
+        with self._use_stub() as stub:
+            await stub.ResumeInstance(req)
 
     async def rewind_orchestration(self, instance_id: str, *,
                                    reason: str | None = None) -> None:
@@ -1436,7 +1451,8 @@ class AsyncTaskHubGrpcClient:
             reason=helpers.get_string_value(reason))
 
         self._logger.info(f"Rewinding instance '{instance_id}'.")
-        await self._get_stub().RewindInstance(req)
+        with self._use_stub() as stub:
+            await stub.RewindInstance(req)
 
     async def restart_orchestration(self, instance_id: str, *,
                                     restart_with_new_instance_id: bool = False) -> str:
@@ -1455,13 +1471,15 @@ class AsyncTaskHubGrpcClient:
             restartWithNewInstanceId=restart_with_new_instance_id)
 
         self._logger.info(f"Restarting instance '{instance_id}'.")
-        res: pb.RestartInstanceResponse = await self._get_stub().RestartInstance(req)
+        with self._use_stub() as stub:
+            res: pb.RestartInstanceResponse = await stub.RestartInstance(req)
         return res.instanceId
 
     async def purge_orchestration(self, instance_id: str, recursive: bool = True) -> PurgeInstancesResult:
         req = pb.PurgeInstancesRequest(instanceId=instance_id, recursive=recursive, isOrchestration=True)
         self._logger.info(f"Purging instance '{instance_id}'.")
-        resp: pb.PurgeInstancesResponse = await self._get_stub().PurgeInstances(req)
+        with self._use_stub() as stub:
+            resp: pb.PurgeInstancesResponse = await stub.PurgeInstances(req)
         return new_purge_instances_result(resp)
 
     async def purge_orchestrations_by(self,
@@ -1477,7 +1495,8 @@ class AsyncTaskHubGrpcClient:
                           f"recursive={recursive}, "
                           f"timeout={timeout}")
         req = build_purge_by_filter_req(created_time_from, created_time_to, runtime_status, recursive, timeout)
-        resp: pb.PurgeInstancesResponse = await self._get_stub().PurgeInstances(req)
+        with self._use_stub() as stub:
+            resp: pb.PurgeInstancesResponse = await stub.PurgeInstances(req)
         return new_purge_instances_result(resp)
 
     async def signal_entity(self,
@@ -1492,7 +1511,8 @@ class AsyncTaskHubGrpcClient:
             await payload_helpers.externalize_payloads_async(
                 req, self._payload_store, instance_id=str(entity_instance_id),
             )
-        await self._get_stub().SignalEntity(req)
+        with self._use_stub() as stub:
+            await stub.SignalEntity(req)
 
     async def get_entity(self,
                          entity_instance_id: EntityInstanceId,
@@ -1500,7 +1520,8 @@ class AsyncTaskHubGrpcClient:
                          ) -> EntityMetadata | None:
         req = pb.GetEntityRequest(instanceId=str(entity_instance_id), includeState=include_state)
         self._logger.info(f"Getting entity '{entity_instance_id}'.")
-        res: pb.GetEntityResponse = await self._get_stub().GetEntity(req)
+        with self._use_stub() as stub:
+            res: pb.GetEntityResponse = await stub.GetEntity(req)
         if not res.exists:
             return None
         if self._payload_store is not None:
@@ -1519,7 +1540,8 @@ class AsyncTaskHubGrpcClient:
 
         while True:
             query_request = build_query_entities_req(entity_query, _continuation_token)
-            resp: pb.QueryEntitiesResponse = await self._get_stub().QueryEntities(query_request)
+            with self._use_stub() as stub:
+                resp: pb.QueryEntitiesResponse = await stub.QueryEntities(query_request)
             if self._payload_store is not None:
                 await payload_helpers.deexternalize_payloads_async(resp, self._payload_store)
             entities += [EntityMetadata.from_entity_metadata(entity, query_request.query.includeState, self._data_converter) for entity in resp.entities]
@@ -1545,7 +1567,8 @@ class AsyncTaskHubGrpcClient:
                 releaseOrphanedLocks=release_orphaned_locks,
                 continuationToken=_continuation_token
             )
-            resp: pb.CleanEntityStorageResponse = await self._get_stub().CleanEntityStorage(req)
+            with self._use_stub() as stub:
+                resp: pb.CleanEntityStorageResponse = await stub.CleanEntityStorage(req)
             empty_entities_removed += resp.emptyEntitiesRemoved
             orphaned_locks_released += resp.orphanedLocksReleased
 

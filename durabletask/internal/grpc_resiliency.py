@@ -1,11 +1,15 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
+import asyncio
+import logging
 import random
 import threading
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from functools import partial
+from typing import Any, Self
 
 import grpc
 import grpc.aio
@@ -64,7 +68,7 @@ class FailureTracker:
             self.consecutive_failures = 0
 
 
-def is_client_transport_failure(method: str, status_code: grpc.StatusCode) -> bool:
+def is_client_transport_failure(method: str | bytes, status_code: grpc.StatusCode) -> bool:
     """Classify a unary RPC failure.
 
     ``method`` is the fully qualified gRPC method path (e.g.
@@ -74,6 +78,8 @@ def is_client_transport_failure(method: str, status_code: grpc.StatusCode) -> bo
     if status_code == grpc.StatusCode.UNAVAILABLE:
         return True
     if status_code == grpc.StatusCode.DEADLINE_EXCEEDED:
+        if isinstance(method, bytes):  # grpc.aio supplies the encoded path.
+            method = method.decode()
         return method not in LONG_POLL_METHODS
     return False
 
@@ -140,7 +146,7 @@ class AsyncClientResiliencyInterceptor(grpc.aio.UnaryUnaryClientInterceptor):
     guarantees the caller sees its original ``AioRpcError`` rather than an
     exception that happened during recreate scheduling.
 
-    Non-``AioRpcError`` exceptions reset the failure counter (matching the
+    Non-``AioRpcError`` exceptions from the continuation reset the counter (matching the
     sync interceptor's policy, where ``.exception()`` returning a non-RpcError
     falls through to ``record_success``). ``CancelledError`` and other
     non-``Exception`` ``BaseException`` subclasses propagate without bookkeeping,
@@ -149,35 +155,78 @@ class AsyncClientResiliencyInterceptor(grpc.aio.UnaryUnaryClientInterceptor):
 
     def __init__(
             self,
-            failure_tracker: FailureTracker,
-            on_recreate: Callable[[], None],
+            threshold: int,
+            on_recreate: Callable[[Self], None],
+            logger: logging.Logger,
     ):
-        self._failure_tracker = failure_tracker
+        self._failure_tracker = FailureTracker(threshold=threshold)
         self._on_recreate = on_recreate
+        self._logger = logger
+        self._outcomes: deque[tuple[str | bytes, grpc.aio.UnaryUnaryCall[Any, Any] | grpc.StatusCode]] = deque()
+        self._observer: asyncio.Task[None] | None = None
 
     async def intercept_unary_unary(
             self,
             continuation: Callable[[grpc.aio.ClientCallDetails, Any], Any],
             client_call_details: grpc.aio.ClientCallDetails,
             request: Any) -> Any:
+        if self._failure_tracker.threshold == 0:
+            return await continuation(client_call_details, request)
+        method = client_call_details.method
         try:
-            response = await continuation(client_call_details, request)
-        except Exception as exc:
-            if isinstance(exc, grpc.aio.AioRpcError):
-                self._record_outcome(client_call_details.method, exc)
+            call: grpc.aio.UnaryUnaryCall[Any, Any] = await continuation(client_call_details, request)
+        except grpc.aio.AioRpcError as exc:
+            self._enqueue_outcome(method, exc.code())
+            raise
+        except Exception:
+            self._enqueue_outcome(method, grpc.StatusCode.UNKNOWN)
+            raise
+
+        # A caller interceptor may return a materialized response. gRPC wraps
+        # it in an already-done call that doesn't implement add_done_callback.
+        if call.done():
+            self._enqueue_outcome(method, call)
+        else:
+            call.add_done_callback(partial(self._enqueue_outcome, method))
+        return call
+
+    def _enqueue_outcome(self, method: str | bytes, outcome: grpc.aio.UnaryUnaryCall[Any, Any] | grpc.StatusCode) -> None:
+        # Reading a completed call's status is async. Process it in completion
+        # order, so an interceptor that raises immediately can't overtake it.
+        self._outcomes.append((method, outcome))
+        if self._observer is None or self._observer.done():
+            self._observer = asyncio.create_task(self._observe_completed())
+            self._observer.add_done_callback(self._observer_done)
+
+    def _observer_done(self, observer: asyncio.Task[None]) -> None:
+        if self._observer is observer:
+            self._observer = None
+        if not observer.cancelled() and (error := observer.exception()) is not None:
+            self._logger.error("Could not record a completed gRPC call", exc_info=error)
+
+    async def _observe_completed(self) -> None:
+        while self._outcomes:
+            method, outcome = self._outcomes.popleft()
+            if isinstance(outcome, grpc.StatusCode):
+                status = outcome
+            else:
+                try:
+                    status = await outcome.code()
+                    if status is grpc.StatusCode.CANCELLED:
+                        # Only awaiting the finished call distinguishes local
+                        # cancellation from a peer's CANCELLED response.
+                        await outcome
+                except grpc.aio.AioRpcError as exc:
+                    status = exc.code()
+                except asyncio.CancelledError:
+                    if (observer := asyncio.current_task()) is not None and observer.cancelling():
+                        raise
+                    continue
+                except Exception:
+                    self._logger.exception("Could not read the status of a completed gRPC call")
+                    continue
+            if is_client_transport_failure(method, status):
+                if self._failure_tracker.record_failure():
+                    self._on_recreate(self)
             else:
                 self._failure_tracker.record_success()
-            raise
-        self._record_outcome(client_call_details.method, None)
-        return response
-
-    def _record_outcome(self, method: str, error: BaseException | None) -> None:
-        if error is None:
-            self._failure_tracker.record_success()
-            return
-        status_code = getattr(error, "code", lambda: None)()
-        if status_code is not None and is_client_transport_failure(method, status_code):
-            if self._failure_tracker.record_failure():
-                self._on_recreate()
-        else:
-            self._failure_tracker.record_success()

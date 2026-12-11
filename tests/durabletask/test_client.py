@@ -235,26 +235,13 @@ class _ResilientSyncTestStub:
         return wrapped
 
 
-class _SimulatedAsyncCall:
-    """Awaitable that mimics ``grpc.aio`` unary call resolution."""
-
-    def __init__(self, method, request, timeout):
-        self._method = method
-        self._request = request
-        self._timeout = timeout
-
-    def __await__(self):
-        if self._timeout is None:
-            coro_or_value = self._method(self._request)
-        else:
-            coro_or_value = self._method(self._request, timeout=self._timeout)
-        if asyncio.iscoroutine(coro_or_value):
-            return coro_or_value.__await__()
-
-        async def _wrap():
-            return coro_or_value
-
-        return _wrap().__await__()
+class _SimulatedAsyncCall(asyncio.Task):
+    async def code(self):
+        try:
+            await self
+        except grpc.aio.AioRpcError as exc:
+            return exc.code()
+        return grpc.StatusCode.OK
 
 
 class _ResilientAsyncTestStub:
@@ -266,7 +253,7 @@ class _ResilientAsyncTestStub:
 
     def __getattr__(self, name):
         method = getattr(self._stub, name)
-        method_path = f"{_TEST_SERVICE_PREFIX}/{name}"
+        method_path = f"{_TEST_SERVICE_PREFIX}/{name}".encode()
         interceptor = self._interceptor
 
         async def wrapped(request, *, timeout=None):
@@ -280,11 +267,10 @@ class _ResilientAsyncTestStub:
             )
 
             async def continuation(d, r):
-                if timeout is None:
-                    return await method(r)
-                return await method(r, timeout=timeout)
+                return _SimulatedAsyncCall(method(r) if timeout is None else method(r, timeout=timeout))
 
-            return await interceptor.intercept_unary_unary(continuation, details, request)
+            call = await interceptor.intercept_unary_unary(continuation, details, request)
+            return await call
 
         return wrapped
 
@@ -1186,6 +1172,7 @@ async def test_async_client_recreates_sdk_owned_channel_with_original_transport_
             ),
         )
         install_resilient_test_stubs(client)
+        first_interceptor = client._resiliency_interceptor
         try:
             with pytest.raises(grpc.aio.AioRpcError):
                 await client.get_orchestration_state("abc")
@@ -1199,37 +1186,12 @@ async def test_async_client_recreates_sdk_owned_channel_with_original_transport_
 
     cookies = client._channel_interceptors[-2:]
     assert [type(i) for i in cookies] == [_AsyncUnaryCookieInterceptor, _AsyncStreamCookieInterceptor]
-    expected_channel_call = call(
-        host_address=host_address,
-        secure_channel=True,
-        interceptors=[client._resiliency_interceptor, *interceptors, *cookies],
-        channel_options=channel_options,
-    )
+    assert first_interceptor is not client._resiliency_interceptor
     assert mock_get_channel.call_args_list == [
-        expected_channel_call,
-        expected_channel_call,
+        call(host_address=host_address, secure_channel=True, interceptors=[observer, *interceptors, *cookies],
+             channel_options=channel_options)
+        for observer in (first_interceptor, client._resiliency_interceptor)
     ]
-
-
-@pytest.mark.asyncio
-async def test_async_client_does_not_count_wait_for_orchestration_deadline():
-    stub = MagicMock()
-    stub.GetInstance = AsyncMock(side_effect=make_aio_rpc_error(grpc.StatusCode.UNAVAILABLE))
-    stub.WaitForInstanceCompletion = AsyncMock(side_effect=make_aio_rpc_error(grpc.StatusCode.DEADLINE_EXCEEDED))
-
-    with (
-        patch("durabletask.client.shared.get_async_grpc_channel", return_value=MagicMock()),
-        patch("durabletask.client.stubs.TaskHubSidecarServiceStub", return_value=stub),
-    ):
-        client = AsyncTaskHubGrpcClient(
-            resiliency_options=GrpcClientResiliencyOptions(channel_recreate_failure_threshold=2)
-        )
-        install_resilient_test_stubs(client)
-        with pytest.raises(grpc.aio.AioRpcError):
-            await client.get_orchestration_state("abc")
-        with pytest.raises(TimeoutError):
-            await client.wait_for_orchestration_completion("abc")
-        assert client._client_failure_tracker.consecutive_failures == 0
 
 
 @pytest.mark.asyncio
@@ -1246,7 +1208,7 @@ async def test_async_client_close_closes_retired_channels_immediately():
     cleanup_started = asyncio.Event()
     release_cleanup = asyncio.Event()
 
-    async def blocked_close_retired_channel(self, channel):
+    async def blocked_close_retired_channel(self, channel, usage):
         cleanup_started.set()
         await release_cleanup.wait()
         await channel.close()

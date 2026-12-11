@@ -96,6 +96,34 @@ the durable instance; see the [async cancellation contract](async-orchestrators.
 Cancelling an asyncio await of a still-running executor thread does not abandon
 that thread's dispatch.
 
+## gRPC client channel recovery
+
+On SDK-owned channels, both clients count consecutive unary RPCs that finish
+with `UNAVAILABLE` or `DEADLINE_EXCEEDED`. A deadline on a wait for orchestration
+start or completion is an expected timeout, not a transport failure. Successful
+replies and other server statuses reset the streak. On the async client, a
+pending call or local cancellation neither increments nor resets it.
+
+By default, five consecutive transport failures trigger a background channel
+replacement, at most once every 30 seconds. Set the threshold or minimum interval
+with `GrpcClientResiliencyOptions`; a threshold of zero disables replacement.
+The failed call keeps its original error and is not retried by channel recovery.
+A missing response does not prove that a mutation failed: check its outcome
+before issuing it again. Caller-provided channels remain the caller's responsibility.
+
+New async RPCs use the replacement immediately. Calls already using the old
+channel, including long polls and history streams, can finish or reach their
+own deadline; the SDK closes that channel after its last call exits. A call
+without a deadline can keep a retired channel open until cancelled. Explicitly
+closing the client cancels outstanding RPCs on current and retired channels.
+The synchronous client retains its 30-second retirement grace period.
+
+A replacement channel is not necessarily a new TCP connection: gRPC can reuse
+its shared subchannel pool. If recovery must establish a separate connection,
+pass `GrpcChannelOptions(raw_options=[("grpc.use_local_subchannel_pool", 1)])`
+when constructing the client. This isolates each channel's pool at the cost of
+giving up connection sharing; it does not guarantee a healthy backend.
+
 ## gRPC worker stream recovery
 
 The worker receives work on a stream but reports completion and abandonment
