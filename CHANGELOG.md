@@ -42,6 +42,11 @@ non-Task first yield scheduled its work and then failed later with an
 
 FIXED
 
+- The in-memory test backend now acquires entity locks in lock-set order
+and defers non-owner calls and signals until the target lock is released.
+Locks are owned by orchestration instance ID: a restarted instance can
+reacquire its existing lock, and cleanup preserves locks whose owner is
+still active.
 - gRPC clients and workers now keep one cookie jar per client or worker and replay HTTP cookies
 set by the backend, such as a load balancer's session-affinity cookie, on later calls. The jar
 learns cookies from response headers and trailers, including a cookie that the backend sets only

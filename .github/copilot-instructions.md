@@ -243,6 +243,8 @@ activate or modify the per-app `.venv` directories created by Nox.
     (installed via `pip install durabletask[azure-blob-payloads]`)
   - `entities/` — durable entity support
   - `testing/` — in-memory backend for testing without a sidecar
+    (follow the [production parity guidance](../durabletask/testing/README.md#production-backend-parity)
+    when implementing or reviewing behavior changes)
   - `internal/` — protobuf definitions, gRPC helpers, tracing (not public API)
 - `durabletask-azuremanaged/` — Azure managed provider source
 - `azure-functions-durable/` — Azure Durable Functions provider source

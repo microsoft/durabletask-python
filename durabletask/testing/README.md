@@ -11,6 +11,19 @@ of the Durable Task backend that runs as a gRPC server. It's designed for
 testing scenarios where you want to test orchestrations without requiring a
 sidecar process or external storage.
 
+### Production Backend Parity
+
+The in-memory backend aims to match observable production behavior wherever
+possible. Before implementing or reviewing a behavior change, check how Azure
+Storage, MSSQL, and Durable Task Scheduler behave. When all three agree,
+preserve that behavior, including known defects or surprising edge cases.
+Don't make in-memory tests pass by assuming guarantees production doesn't
+provide.
+
+When the backends differ or parity isn't practical, document what the
+in-memory backend models, where it differs, and what callers should verify
+against their deployment backend.
+
 ### Features
 
 - **In-memory state storage**: All orchestration state is stored in memory
@@ -256,6 +269,18 @@ The in-memory backend is designed for testing and has some limitations compared 
 2. **No distributed execution**: Runs in a single process
 3. **No history streaming**: StreamInstanceHistory is not implemented
 4. **No recursive termination**: Recursive termination is not supported
+
+Entity locks and pending lock requests are keyed by orchestration instance ID,
+not execution. If an instance ID is reused, a pending request can grant a lock
+to the new execution, and a delayed unlock from an older critical section can
+release the lock held by that same instance ID.
+
+Like Azure Storage and MSSQL, the in-memory backend ignores an unlock when
+the sender does not currently own the target entity. It does not cancel a
+pending acquisition. Durable Task Scheduler may instead defer such an unlock
+behind the pending request when a different instance holds the target entity.
+Do not rely on an early unlock to cancel an acquisition; verify release timing
+against your deployment backend.
 
 ### Best Practices
 
