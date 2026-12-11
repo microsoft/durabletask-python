@@ -25,6 +25,11 @@ orchestrator support.
 
 FIXED
 
+- With the corresponding core SDK, Scheduler clients and workers replay backend affinity
+cookies on SDK-created channels. Caller cookies take precedence and count toward the
+4 KiB cookie replay limit. Cookie storage remains bounded under churn, and cookies follow
+the configured gRPC authority. Async client interceptors retain live call cancellation
+and stream reads. See the [core changelog](../CHANGELOG.md#unreleased).
 - After upgrading both core and the Scheduler provider, workers automatically
 reconnect when a completion or abandonment cannot be confirmed, so work is not
 left assigned to an otherwise healthy stream. Older workers keep their previous
