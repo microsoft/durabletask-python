@@ -110,7 +110,7 @@ class ClientResiliencyInterceptor(grpc.UnaryUnaryClientInterceptor):
     def __init__(
             self,
             failure_tracker: FailureTracker,
-            on_recreate: Callable[[], None],
+            on_recreate: Callable[[Self], None],
     ):
         self._failure_tracker = failure_tracker
         self._on_recreate = on_recreate
@@ -132,7 +132,7 @@ class ClientResiliencyInterceptor(grpc.UnaryUnaryClientInterceptor):
         status_code = getattr(error, "code", lambda: None)()
         if status_code is not None and is_client_transport_failure(method, status_code):
             if self._failure_tracker.record_failure():
-                self._on_recreate()
+                self._on_recreate(self)
         else:
             self._failure_tracker.record_success()
 
