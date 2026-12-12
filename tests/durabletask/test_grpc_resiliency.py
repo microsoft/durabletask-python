@@ -5,7 +5,7 @@ import asyncio
 import gc
 import weakref
 from contextvars import ContextVar
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import grpc
 import pytest
@@ -18,6 +18,7 @@ from durabletask.grpc_options import (
 from durabletask.internal import orchestrator_service_pb2 as pb
 from durabletask.internal import orchestrator_service_pb2_grpc as stubs
 from durabletask.internal.grpc_resiliency import (
+    ClientResiliencyInterceptor,
     FailureTracker,
     get_full_jitter_delay_seconds,
     is_client_transport_failure,
@@ -437,3 +438,22 @@ async def test_async_retired_channel_outcome_does_not_change_replacement_streak(
         await _get_failure(client, grpc.StatusCode.UNAVAILABLE)
         await asyncio.wait_for(client._recreate_done_event.wait(), timeout=5)
         assert client._channel is not replacement
+
+
+def test_sync_resiliency_interceptor_passes_self_to_on_recreate():
+    tracker = FailureTracker(threshold=1)
+    sources: list[ClientResiliencyInterceptor] = []
+    interceptor = ClientResiliencyInterceptor(tracker, sources.append)
+
+    class _FakeRpcError(grpc.RpcError):
+        def code(self) -> grpc.StatusCode:
+            return grpc.StatusCode.UNAVAILABLE
+
+    class _ErrorCall:
+        def exception(self) -> grpc.RpcError:
+            return _FakeRpcError()
+
+    details = MagicMock(method="/TaskHubSidecarService/GetInstance")
+    interceptor.intercept_unary_unary(lambda _d, _r: _ErrorCall(), details, object())
+
+    assert sources == [interceptor]
