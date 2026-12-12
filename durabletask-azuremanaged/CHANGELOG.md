@@ -22,6 +22,8 @@ waiter cancellation.
 See the [async contract](../docs/async-orchestrators.md) for dispatch cleanup
 and replay/upgrade precautions. Requires a `durabletask` release with async
 orchestrator support.
+- With the corresponding core SDK release, `DurableTaskSchedulerWorker` runs
+`async def` activities without occupying a worker thread while they wait on I/O.
 
 FIXED
 

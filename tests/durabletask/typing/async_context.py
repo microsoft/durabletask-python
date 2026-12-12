@@ -17,6 +17,10 @@ def increment(ctx: task.ActivityContext, value: int) -> int:
     return value + 1
 
 
+async def fetch(ctx: task.ActivityContext, url: str) -> int:
+    return len(url)
+
+
 async def child(ctx: task.AsyncOrchestrationContext, value: int) -> str:
     return str(value)
 
@@ -54,6 +58,7 @@ async def check_cold_operations(
     assert_type(ops, task.AsyncOrchestrationContext)
     activity: Coroutine[Any, Any, int] = ops.call_activity(increment, input=1)
     assert_type(await activity, int)
+    assert_type(await ops.call_activity(fetch, input="https://example.com"), int)
     assert_type(await ops.call_activity("named", return_type=str), str)
     assert_type(await ops.call_activity("named"), Any)
     assert_type(await ops.call_sub_orchestrator(child, input=1), Any)

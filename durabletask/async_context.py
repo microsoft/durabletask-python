@@ -168,6 +168,16 @@ class AsyncOrchestrationContext:
 
     @overload
     async def call_activity(
+        self, activity: task.AsyncActivity[TInput, TOutput], *,
+        input: TInput | None = ...,
+        retry_policy: task.RetryPolicy | None = ...,
+        tags: dict[str, str] | None = ...,
+        return_type: None = ...,
+    ) -> TOutput:
+        ...
+
+    @overload
+    async def call_activity(
         self, activity: task.Activity[TInput, TOutput], *,
         input: TInput | None = ...,
         retry_policy: task.RetryPolicy | None = ...,
