@@ -13,6 +13,11 @@ ADDED
 synchronous and asynchronous orchestration scheduling, including legacy
 `OrchestrationStatus.CANCELED`. Omission preserves backend defaults; existing
 protobuf policies remain supported. See [ID reuse](docs/features.md#orchestration-id-reuse).
+- Activities can now be `async def` functions. Async activities run on an event
+loop dedicated to them, so an I/O-bound activity no longer occupies a worker thread
+while it waits; the number running at once is bounded by
+`ConcurrencyOptions.maximum_concurrent_activity_work_items`, and `call_activity()`
+types its task with the awaited result. See [activities](docs/features.md#activities).
 - Added `async def` orchestrators in preview; their API and replay behavior may
 change before general availability. They receive an `AsyncOrchestrationContext`
 whose durable operations are cold coroutines, support durable asyncio timers
@@ -39,9 +44,15 @@ as a bare `yield` or `yield [task]`, now fails on its first dispatch with a
 Previously a bare first `yield` left the instance pending indefinitely, and a
 non-Task first yield scheduled its work and then failed later with an
 `AttributeError`.
+- A synchronous activity that returns a coroutine now fails with a `TypeError`
+asking for an `async def` function, instead of a JSON serialization error.
+Other return values, including serializable awaitable objects, are unchanged.
 
 FIXED
 
+- When a work item's handler fails, the worker now abandons the work item before
+releasing its gRPC channel. Previously, if a reconnect had retired that channel,
+it could be closed before the abandonment was sent.
 - Async gRPC clients now recreate SDK-owned channels after consecutive transport
 failures. A pending call or local cancellation does not reset the failure count,
 and a long-poll timeout does not trigger recovery. Active calls drain on the
