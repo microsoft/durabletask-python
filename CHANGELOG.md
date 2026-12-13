@@ -42,6 +42,11 @@ non-Task first yield scheduled its work and then failed later with an
 
 FIXED
 
+- Synchronous `TaskHubGrpcClient` channel recovery now isolates failure tracking and
+recreation triggers per SDK-owned channel so late outcomes from retired channels cannot
+skew or re-trigger recovery on the active channel, and applies the replacement cooldown
+only after the first channel replacement. See
+[channel recovery](docs/supported-patterns.md#grpc-client-channel-recovery).
 - The in-memory test backend now acquires entity locks in lock-set order
 and defers non-owner calls and signals until the target lock is released.
 Locks are owned by orchestration instance ID: a restarted instance can

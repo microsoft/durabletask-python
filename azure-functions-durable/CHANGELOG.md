@@ -37,6 +37,9 @@ minimum updates belong in the dedicated release PR.
 
 FIXED
 
+- With the corresponding core SDK, synchronous Functions clients isolate channel
+recovery failure tracking and triggers per SDK-owned channel and apply the
+replacement cooldown only after the first channel replacement.
 - With the corresponding core SDK update, exponential backoff that exceeds
 `max_retry_interval` no longer fails the orchestration with `OverflowError`.
 - With the corresponding core SDK, async Functions clients now recover their
