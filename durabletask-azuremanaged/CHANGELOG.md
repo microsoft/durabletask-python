@@ -7,6 +7,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+FIXED
+
+- With the corresponding core SDK, `DurableTaskSchedulerClient` isolates channel
+recovery failure tracking and triggers per SDK-owned channel so retired channels
+cannot affect the active channel, and measures replacement cooldown from after
+replacement installation completes, starting at the first channel replacement. See
+[channel recovery](../docs/supported-patterns.md#grpc-client-channel-recovery).
+
 ## v1.14.0
 
 ADDED
