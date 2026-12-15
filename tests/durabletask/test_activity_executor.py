@@ -3,7 +3,11 @@
 
 import json
 import logging
+import warnings
+from dataclasses import dataclass
 from typing import Any
+
+import pytest
 
 from durabletask import task, worker
 from durabletask.serialization import JsonDataConverter
@@ -49,6 +53,41 @@ def test_activity_not_registered():
 
     assert type(caught_exception) is worker.ActivityNotRegisteredError
     assert "Bogus" in str(caught_exception)
+
+
+def test_sync_execute_rejects_coroutine_result():
+    """A sync call that returns a coroutine fails with a clear error instead of a serialization error"""
+    async def test_activity(ctx: task.ActivityContext, _):
+        return "never"
+
+    def wrapper(ctx: task.ActivityContext, test_input: Any):
+        return test_activity(ctx, test_input)
+
+    executor, name = _get_activity_executor(wrapper)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)  # the coroutine is closed, not leaked
+        with pytest.raises(TypeError, match="async def"):
+            executor.execute(TEST_INSTANCE_ID, name, TEST_TASK_ID, None)
+
+
+@dataclass
+class _AwaitableResult:
+    value: int
+
+    def __await__(self):
+        yield
+        return self.value
+
+
+def test_sync_activity_keeps_serializable_awaitable_result():
+    """An awaitable that is plain data is serialized like any other result, as before"""
+    def test_activity(ctx: task.ActivityContext, _):
+        return _AwaitableResult(7)
+
+    executor, name = _get_activity_executor(test_activity)
+    result = executor.execute(TEST_INSTANCE_ID, name, TEST_TASK_ID, None)
+    assert result is not None
+    assert json.loads(result) == {"value": 7}
 
 
 def _get_activity_executor(fn: task.Activity) -> tuple[worker._ActivityExecutor, str]:

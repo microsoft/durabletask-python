@@ -2,6 +2,7 @@
 # Licensed under the MIT License.
 
 import asyncio
+import contextvars
 import inspect
 import itertools
 import json
@@ -11,6 +12,7 @@ import queue
 import time
 from collections.abc import Callable, Coroutine, Generator, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from threading import Condition, Event, Lock, Thread
@@ -718,6 +720,7 @@ class TaskHubGrpcWorker:
                 self._channel_interceptors.append(cookies)
 
         self._async_worker_manager = _AsyncWorkerManager(self._concurrency_options, self._logger)
+        self._async_activity_loop = _AsyncActivityLoop()
         self._maximum_timer_interval = maximum_timer_interval
         self._work_item_filters: WorkItemFilters | None = None
         self._auto_generate_work_item_filters: bool = False
@@ -952,32 +955,42 @@ class TaskHubGrpcWorker:
                 owner: _WorkItemStreamRecovery | None,
                 hand_off_on_error: bool = False,
         ) -> Callable[..., Any]:
-            if owner is None:
-                def untracked(*args: Any, **kwargs: Any) -> Any:
-                    try:
-                        return handler(*args, **kwargs)
-                    finally:
-                        release()
-                return untracked
-
-            def wrapped(*args: Any, **kwargs: Any) -> Any:
-                # Check on the executor thread, not at queue submission: a
-                # saturated pool can start this callback after its stream drains.
-                if not owner.try_start():
+            @contextmanager
+            def admission() -> Generator[bool, None, None]:
+                # Check when the handler starts, not at queue submission: a
+                # saturated pool can start it after its stream drains.
+                if owner is not None and not owner.try_start():
                     release()
+                    yield False
                     return
                 release_on_exit = True
                 try:
-                    return handler(*args, **kwargs)
+                    yield True
                 except Exception:
                     # Keep the channel available for the manager's abandonment
                     # handler. It too must pass admission before using the token.
                     release_on_exit = not hand_off_on_error
                     raise
                 finally:
-                    owner.finish_item()
+                    if owner is not None:
+                        owner.finish_item()
                     if release_on_exit:
                         release()
+
+            if inspect.iscoroutinefunction(handler):
+                # Keep coroutine handlers recognizable as such, so the worker
+                # manager awaits them instead of calling them from the thread pool.
+                async def wrapped_async(*args: Any, **kwargs: Any) -> Any:
+                    with admission() as admitted:
+                        if admitted:
+                            return await handler(*args, **kwargs)
+
+                return wrapped_async
+
+            def wrapped(*args: Any, **kwargs: Any) -> Any:
+                with admission() as admitted:
+                    if admitted:
+                        return handler(*args, **kwargs)
 
             return wrapped
 
@@ -1174,7 +1187,7 @@ class TaskHubGrpcWorker:
                         elif work_item.HasField("activityRequest"):
                             submit_work_item(
                                 self._async_worker_manager.submit_activity,
-                                self._execute_activity,
+                                self._get_activity_handler(work_item.activityRequest),
                                 self._cancel_activity,
                                 work_item.activityRequest,
                                 stub,
@@ -1295,7 +1308,10 @@ class TaskHubGrpcWorker:
         invalidate_connection(close_channel=True)
         self._logger.info("No longer listening for work items")
         self._async_worker_manager.shutdown()
-        await worker_task
+        try:
+            await worker_task
+        finally:
+            self._async_activity_loop.stop()
 
     def stop(self):
         """Stops the worker and waits for any pending work items to complete."""
@@ -1562,73 +1578,218 @@ class TaskHubGrpcWorker:
                 payload_helpers.deexternalize_payloads(req, self._payload_store)
             try:
                 executor = _ActivityExecutor(self._registry, self._logger, self._data_converter)
-                with tracing.suppress_span_emission(not self._emit_trace_spans):
-                    with tracing.start_span(
-                        tracing.create_span_name("activity", req.name),
-                        trace_context=req.parentTraceContext,
-                        kind=tracing.SpanKind.SERVER,
-                        attributes={
-                            tracing.ATTR_TASK_TYPE: "activity",
-                            tracing.ATTR_TASK_INSTANCE_ID: instance_id,
-                            tracing.ATTR_TASK_NAME: req.name,
-                            tracing.ATTR_TASK_TASK_ID: str(req.taskId),
-                        },
-                    ) as span:
-                        try:
-                            result = executor.execute(
-                                instance_id, req.name, req.taskId, req.input.value
-                            )
-                        except Exception as ex:
-                            tracing.set_span_error(span, ex)
-                            raise
-                res = pb.ActivityResponse(
-                    instanceId=instance_id,
-                    taskId=req.taskId,
-                    result=ph.get_string_value(result),
-                    completionToken=completionToken,
-                )
-            except Exception as ex:
-                res = pb.ActivityResponse(
-                    instanceId=instance_id,
-                    taskId=req.taskId,
-                    failureDetails=ph.new_failure_details(
-                        ex, self._exception_properties_provider, self._logger),
-                    completionToken=completionToken,
-                )
-
-            completion_attempted = False
-            try:
-                # Externalize any large payloads in the response
-                try:
-                    if self._payload_store is not None:
-                        payload_helpers.externalize_payloads(
-                            res, self._payload_store, instance_id=instance_id,
+                with self._start_activity_span(req) as span:
+                    try:
+                        result = executor.execute(
+                            instance_id, req.name, req.taskId, req.input.value
                         )
-                except (pe.PayloadSizeExceededError, pe.PayloadValidationError) as ex:
-                    self._logger.warning(
-                        f"Activity '{req.name}#{req.taskId}' of orchestration '{instance_id}' "
-                        f"failed payload validation: {ex}"
-                    )
-                    res = pb.ActivityResponse(
-                        instanceId=instance_id,
-                        taskId=req.taskId,
-                        completionToken=completionToken,
-                        failureDetails=pb.TaskFailureDetails(
-                            errorType=ph.get_qualified_name(type(ex)),
-                            errorMessage=str(ex)[:1024],
-                            isNonRetriable=True,
-                        ),
-                    )
-                completion_attempted = True
-                stub.CompleteActivityTask(res)
+                    except Exception as ex:
+                        tracing.set_span_error(span, ex)
+                        raise
+                res = self._new_activity_response(req, completionToken, result)
             except Exception as ex:
-                if not completion_attempted and isinstance(stub, _SettlementTrackingStub):
-                    raise  # No RPC attempted: the manager can safely abandon.
-                self._logger.exception(
-                    f"Failed to deliver activity response for '{req.name}#{req.taskId}' of orchestration ID '{instance_id}' to sidecar: {ex}"
-                )
+                res = self._new_activity_failure_response(req, completionToken, ex)
+
+            self._complete_activity_task(req, stub, res)
         finally:
             self._on_activity_execution_completed(req)
+
+    async def _execute_activity_async(
+            self,
+            req: pb.ActivityRequest,
+            stub: Any,
+            completionToken: Any,
+    ) -> None:
+        """Executes an ``async def`` activity on the worker's async activity loop.
+
+        The activity runs on an event loop of its own rather than the loop that
+        receives work items, so reconnecting to the sidecar does not stall it and
+        a slow activity does not stall dispatch. If this call is cancelled, the
+        activity is cancelled too, and this call returns only once the activity
+        has handed its work item back, so the channel outlives every RPC made
+        on behalf of the work item.
+        """
+        activity = self._async_activity_loop.start(
+            self._run_async_activity(req, stub, completionToken)
+        )
+        try:
+            await asyncio.shield(activity.done)
+        except asyncio.CancelledError:
+            activity.cancel()
+            await _wait_until_done(activity.done)
+            raise
+
+    async def _run_async_activity(
+            self,
+            req: pb.ActivityRequest,
+            stub: Any,
+            completionToken: Any,
+    ) -> None:
+        """Runs an ``async def`` activity and reports its outcome to the sidecar.
+
+        Only the activity itself runs on the event loop. Payload conversion, the
+        payload store and the sidecar RPCs block, so they run in the worker's
+        thread pool, which ``maximum_thread_pool_workers`` bounds.
+        """
+        self._on_activity_execution_started(req)
+        try:
+            try:
+                res = await self._produce_async_activity_response(req, completionToken)
+            except asyncio.CancelledError:
+                # The worker is cancelling the activity: hand the work item back
+                # so that the backend can redeliver it.
+                await _wait_until_done(
+                    self._run_blocking(self._cancel_activity, req, stub, completionToken)
+                )
+                raise
+            # Once the completion RPC has started, it can't be withdrawn: if a
+            # cancellation arrives meanwhile, wait for the RPC rather than also
+            # abandoning the work item.
+            delivery = self._run_blocking(self._complete_activity_task, req, stub, res)
+            await _wait_until_done(delivery)
+            if _is_being_cancelled():
+                if delivery.exception() is not None:
+                    # The RPC was never attempted, and the manager doesn't
+                    # abandon cancelled work items: hand it back here.
+                    await _wait_until_done(
+                        self._run_blocking(self._cancel_activity, req, stub, completionToken)
+                    )
+                raise asyncio.CancelledError()
+            delivery.result()  # Raises if the manager must abandon the work item.
+        finally:
+            self._on_activity_execution_completed(req)
+
+    async def _produce_async_activity_response(
+            self,
+            req: pb.ActivityRequest,
+            completionToken: Any,
+    ) -> pb.ActivityResponse:
+        instance_id = req.orchestrationInstance.instanceId
+        # De-externalize any large-payload tokens in the incoming request
+        if self._payload_store is not None:
+            await self._run_blocking(
+                payload_helpers.deexternalize_payloads, req, self._payload_store
+            )
+        executor = _ActivityExecutor(self._registry, self._logger, self._data_converter)
+        try:
+            with self._start_activity_span(req) as span:
+                try:
+                    fn, ctx, activity_input = await self._run_blocking(
+                        executor.prepare, instance_id, req.name, req.taskId, req.input.value
+                    )
+                    activity_output = await fn(ctx, activity_input)
+                    result = await self._run_blocking(
+                        executor.serialize_output, instance_id, req.name, req.taskId,
+                        activity_output,
+                    )
+                except Exception as ex:
+                    tracing.set_span_error(span, ex)
+                    raise
+            return self._new_activity_response(req, completionToken, result)
+        except asyncio.CancelledError as ex:
+            if _is_being_cancelled():
+                raise
+            # The activity's own code raised CancelledError, for example by
+            # awaiting a cancelled future: report it as the activity's failure.
+            return self._new_activity_failure_response(req, completionToken, ex)
+        except Exception as ex:
+            return self._new_activity_failure_response(req, completionToken, ex)
+
+    def _run_blocking(self, fn: Callable[..., T], *args: Any) -> asyncio.Future[T]:
+        """Runs ``fn`` in the worker's thread pool, in the caller's context."""
+        context = contextvars.copy_context()
+        return asyncio.get_running_loop().run_in_executor(
+            self._async_worker_manager.thread_pool, partial(context.run, fn, *args)
+        )
+
+    def _get_activity_handler(self, req: pb.ActivityRequest) -> Callable[..., Any]:
+        """Returns the handler that executes the activity named by the request."""
+        fn = self._registry.get_activity(req.name)
+        if fn is not None and inspect.iscoroutinefunction(fn):
+            return self._execute_activity_async
+        return self._execute_activity
+
+    @contextmanager
+    def _start_activity_span(self, req: pb.ActivityRequest):
+        with tracing.suppress_span_emission(not self._emit_trace_spans):
+            with tracing.start_span(
+                tracing.create_span_name("activity", req.name),
+                trace_context=req.parentTraceContext,
+                kind=tracing.SpanKind.SERVER,
+                attributes={
+                    tracing.ATTR_TASK_TYPE: "activity",
+                    tracing.ATTR_TASK_INSTANCE_ID: req.orchestrationInstance.instanceId,
+                    tracing.ATTR_TASK_NAME: req.name,
+                    tracing.ATTR_TASK_TASK_ID: str(req.taskId),
+                },
+            ) as span:
+                yield span
+
+    def _new_activity_response(
+            self,
+            req: pb.ActivityRequest,
+            completionToken: Any,
+            result: str | None,
+    ) -> pb.ActivityResponse:
+        return pb.ActivityResponse(
+            instanceId=req.orchestrationInstance.instanceId,
+            taskId=req.taskId,
+            result=ph.get_string_value(result),
+            completionToken=completionToken,
+        )
+
+    def _new_activity_failure_response(
+            self,
+            req: pb.ActivityRequest,
+            completionToken: Any,
+            ex: BaseException,
+    ) -> pb.ActivityResponse:
+        return pb.ActivityResponse(
+            instanceId=req.orchestrationInstance.instanceId,
+            taskId=req.taskId,
+            failureDetails=ph.new_failure_details(
+                ex, self._exception_properties_provider, self._logger),
+            completionToken=completionToken,
+        )
+
+    def _complete_activity_task(
+            self,
+            req: pb.ActivityRequest,
+            stub: Any,
+            res: pb.ActivityResponse,
+    ) -> None:
+        instance_id = req.orchestrationInstance.instanceId
+        completion_attempted = False
+        try:
+            # Externalize any large payloads in the response
+            try:
+                if self._payload_store is not None:
+                    payload_helpers.externalize_payloads(
+                        res, self._payload_store, instance_id=instance_id,
+                    )
+            except (pe.PayloadSizeExceededError, pe.PayloadValidationError) as ex:
+                self._logger.warning(
+                    f"Activity '{req.name}#{req.taskId}' of orchestration '{instance_id}' "
+                    f"failed payload validation: {ex}"
+                )
+                res = pb.ActivityResponse(
+                    instanceId=instance_id,
+                    taskId=req.taskId,
+                    completionToken=res.completionToken,
+                    failureDetails=pb.TaskFailureDetails(
+                        errorType=ph.get_qualified_name(type(ex)),
+                        errorMessage=str(ex)[:1024],
+                        isNonRetriable=True,
+                    ),
+                )
+            completion_attempted = True
+            stub.CompleteActivityTask(res)
+        except Exception as ex:
+            if not completion_attempted and isinstance(stub, _SettlementTrackingStub):
+                raise  # No RPC attempted: the manager can safely abandon.
+            self._logger.exception(
+                f"Failed to deliver activity response for '{req.name}#{req.taskId}' of orchestration ID '{instance_id}' to sidecar: {ex}"
+            )
 
     def _cancel_activity(
             self,
@@ -2126,6 +2287,18 @@ class _RuntimeOrchestrationContext(task.OrchestrationContext):
             tags: dict[str, str] | None = ...,
             return_type: type[T],
     ) -> task.CompletableTask[T]:
+        ...
+
+    @overload
+    def call_activity(
+            self,
+            activity: task.AsyncActivity[TInput, TOutput],
+            *,
+            input: TInput | None = ...,
+            retry_policy: task.RetryPolicy | None = ...,
+            tags: dict[str, str] | None = ...,
+            return_type: None = ...,
+    ) -> task.CompletableTask[TOutput]:
         ...
 
     @overload
@@ -3689,6 +3862,133 @@ class _OrchestrationExecutor:
             return (source_version > default_version) - (source_version < default_version)
 
 
+def _is_being_cancelled() -> bool:
+    """Returns True if the current task has been asked to cancel.
+
+    Tells a cancellation of the task apart from a CancelledError that merely
+    propagates from code it awaits, such as a cancelled future.
+    """
+    current = asyncio.current_task()
+    return current is not None and current.cancelling() > 0
+
+
+async def _wait_until_done(future: asyncio.Future[Any]) -> None:
+    """Waits for ``future`` to finish, even if the caller is cancelled meanwhile.
+
+    Used where the work behind ``future`` can't be interrupted, such as an RPC
+    running in a thread. This function never cancels ``future``, and it leaves
+    the outcome to whoever else observes it: exceptions are not raised here.
+    """
+    while not future.done():
+        try:
+            await asyncio.wait({future})
+        except asyncio.CancelledError:
+            continue
+    if not future.cancelled():
+        # Mark the exception as retrieved; callers that care check the future.
+        future.exception()
+
+
+@dataclass
+class _AsyncActivityHandle:
+    """An activity running on the async activity loop, seen from another loop."""
+    done: asyncio.Future[Any]
+    cancel: Callable[[], None]
+
+
+class _AsyncActivityLoop:
+    """Runs ``async def`` activities on an event loop in a dedicated thread.
+
+    The worker's own event loop receives work items and reconnects to the
+    sidecar, which involves blocking calls. Running activities on a separate
+    loop keeps those calls from stalling activities, and keeps an activity that
+    blocks its loop from stalling the dispatch of other work items.
+
+    The loop starts with the first activity and stops with :meth:`stop`.
+    """
+
+    def __init__(self):
+        self._lock = Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: Thread | None = None
+
+    def start(self, coro: Any) -> _AsyncActivityHandle:
+        """Starts ``coro`` on the activity loop.
+
+        Must be called from a running event loop. The returned handle's
+        ``done`` future belongs to that loop and completes once ``coro`` has
+        finished, including after ``cancel()``.
+        """
+        caller_loop = asyncio.get_running_loop()
+        done: asyncio.Future[Any] = caller_loop.create_future()
+        activity_loop = self._get_loop()
+        task: asyncio.Task[Any] | None = None
+
+        def resolve(finished: asyncio.Task[Any]) -> None:
+            if done.done():
+                return
+            if finished.cancelled():
+                done.cancel()
+            elif finished.exception() is not None:
+                done.set_exception(cast(BaseException, finished.exception()))
+            else:
+                done.set_result(finished.result())
+
+        def run() -> None:
+            nonlocal task
+            task = activity_loop.create_task(coro)
+            task.add_done_callback(
+                lambda finished: caller_loop.call_soon_threadsafe(resolve, finished)
+            )
+
+        def cancel_on_activity_loop() -> None:
+            # Callbacks run in the order they were scheduled, so ``run`` has
+            # already created the task.
+            assert task is not None
+            task.cancel()
+
+        def cancel() -> None:
+            activity_loop.call_soon_threadsafe(cancel_on_activity_loop)
+
+        activity_loop.call_soon_threadsafe(run)
+        return _AsyncActivityHandle(done=done, cancel=cancel)
+
+    def stop(self) -> None:
+        """Stops the loop once its pending callbacks have run, and waits for its thread."""
+        with self._lock:
+            loop, thread = self._loop, self._thread
+            self._loop = self._thread = None
+        if loop is not None and thread is not None:
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join()
+
+    def _get_loop(self) -> asyncio.AbstractEventLoop:
+        with self._lock:
+            if self._loop is None:
+                loop = asyncio.new_event_loop()
+                thread = Thread(
+                    target=self._run_loop,
+                    args=(loop,),
+                    name="DurableTask-async-activities",
+                    daemon=True,
+                )
+                thread.start()
+                self._loop, self._thread = loop, thread
+            return self._loop
+
+    @staticmethod
+    def _run_loop(loop: asyncio.AbstractEventLoop) -> None:
+        asyncio.set_event_loop(loop)
+        try:
+            loop.run_forever()
+        finally:
+            try:
+                loop.run_until_complete(loop.shutdown_asyncgens())
+                loop.run_until_complete(loop.shutdown_default_executor())
+            finally:
+                loop.close()
+
+
 class _ActivityExecutor:
     def __init__(self, registry: _Registry, logger: logging.Logger,
                  data_converter: DataConverter):
@@ -3704,6 +4004,30 @@ class _ActivityExecutor:
             encoded_input: str | None,
     ) -> str | None:
         """Executes an activity function and returns the serialized result, if any."""
+        fn, ctx, activity_input = self.prepare(orchestration_id, name, task_id, encoded_input)
+
+        # Execute the activity function
+        activity_output = fn(ctx, activity_input)
+        if inspect.iscoroutine(activity_output):
+            # A coroutine can't be serialized; it usually means an async
+            # function the worker didn't recognize as one, e.g. behind a
+            # synchronous decorator.
+            activity_output.close()
+            raise TypeError(
+                f"Activity '{name}' returned a coroutine from a synchronous call. "
+                "Register an 'async def' function so the worker awaits it."
+            )
+
+        return self.serialize_output(orchestration_id, name, task_id, activity_output)
+
+    def prepare(
+            self,
+            orchestration_id: str,
+            name: str,
+            task_id: int,
+            encoded_input: str | None,
+    ) -> tuple[task.Activity[Any, Any], task.ActivityContext, Any]:
+        """Looks up an activity and deserializes its input, ready to call it."""
         self._logger.debug(
             f"{orchestration_id}/{task_id}: Executing activity '{name}'..."
         )
@@ -3716,10 +4040,16 @@ class _ActivityExecutor:
         input_type = type_discovery.activity_input_type(fn, self._data_converter) if encoded_input else None
         activity_input = self._data_converter.deserialize(encoded_input, input_type)
         ctx = task.ActivityContext(orchestration_id, task_id)
+        return fn, ctx, activity_input
 
-        # Execute the activity function
-        activity_output = fn(ctx, activity_input)
-
+    def serialize_output(
+            self,
+            orchestration_id: str,
+            name: str,
+            task_id: int,
+            activity_output: Any,
+    ) -> str | None:
+        """Serializes an activity's result."""
         encoded_output = self._data_converter.serialize(activity_output)
         chars = len(encoded_output) if encoded_output else 0
         self._logger.debug(

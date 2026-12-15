@@ -135,6 +135,27 @@ guarantees, meaning that they will be executed at least once but may be executed
 the event of a transient failure. Activity functions are where the real "work" of any orchestration
 is done.
 
+Activities can also be `async def` functions. The worker awaits them on an event loop dedicated to
+async activities instead of running them in its thread pool, so I/O-bound activities (HTTP or
+database calls, async SDK clients) don't each hold a thread while they wait. Their concurrency is
+bounded by `ConcurrencyOptions.maximum_concurrent_activity_work_items`. Input and output conversion,
+large-payload storage, and reporting the result still run in the worker's thread pool, bounded by
+`maximum_thread_pool_workers`.
+
+```python
+async def fetch_profile(ctx: task.ActivityContext, user_id: str) -> dict:
+    async with httpx.AsyncClient() as http:
+        response = await http.get(f"https://example.com/users/{user_id}")
+        return response.json()
+```
+
+Async activities share their event loop: avoid blocking calls in them (synchronous I/O or long
+CPU-bound work), which would delay every other async activity. Keep such work in ordinary `def`
+activities. The worker detects async activities with `inspect.iscoroutinefunction()`, which
+recognizes `async def` functions, methods, and `functools.partial` objects wrapping them; register
+other callables that return a coroutine as `async def` functions. Both generator and
+[async orchestrators](async-orchestrators.md) can schedule them.
+
 ### Durable timers
 
 Orchestrations can schedule durable timers using the `create_timer` API. These timers are durable,

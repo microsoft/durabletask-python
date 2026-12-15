@@ -566,12 +566,127 @@ async def test_worker_releases_inflight_channel_when_activity_handler_raises(mon
     created_channels[0].close.assert_not_called()
 
     _, submission = worker_manager.submissions[0]
-    func, _, req, stub, completion_token = submission
+    func, cancellation_func, req, stub, completion_token = submission
     with pytest.raises(RuntimeError, match="boom"):
         func(req, stub, completion_token)
 
+    # The manager abandons the work item next, through the same channel.
+    created_channels[0].close.assert_not_called()
+    cancellation_func(req, stub, completion_token)
+
     created_channels[0].close.assert_called_once()
     created_channels[1].close.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_worker_releases_channel_when_abandonment_fails(monkeypatch):
+    """A failed abandonment still releases the work item's channel."""
+    worker = TaskHubGrpcWorker()
+    worker_manager = DummyWorkerManager()
+    worker._async_worker_manager = worker_manager
+    monkeypatch.setattr(worker._shutdown, "wait", lambda timeout: False)
+
+    def fail(req, stub, completion_token):
+        raise RuntimeError("boom")
+
+    worker._execute_activity = fail
+    worker._cancel_activity = fail
+
+    created_channels = []
+
+    def get_grpc_channel(*args, **kwargs):
+        channel = MagicMock(name=f"channel-{len(created_channels) + 1}")
+        created_channels.append(channel)
+        return channel
+
+    first_stub = MagicMock()
+    first_stub.GetWorkItems.return_value = FakeResponseStream(items=[_make_activity_work_item()])
+    second_stub = MagicMock()
+    second_stub.GetWorkItems.side_effect = _cancel_after_shutdown(worker)
+    stubs = [first_stub, second_stub]
+
+    monkeypatch.setattr("durabletask.worker.shared.get_grpc_channel", get_grpc_channel)
+    monkeypatch.setattr("durabletask.worker.stubs.TaskHubSidecarServiceStub", lambda channel: stubs.pop(0))
+
+    await worker._async_run_loop()
+
+    _, (func, cancellation_func, req, stub, completion_token) = worker_manager.submissions[0]
+    with pytest.raises(RuntimeError, match="boom"):
+        func(req, stub, completion_token)
+    with pytest.raises(RuntimeError, match="boom"):
+        cancellation_func(req, stub, completion_token)
+
+    created_channels[0].close.assert_called_once()
+
+
+def _echo_activity(ctx, value):
+    return value
+
+
+async def _async_echo_activity(ctx, value):
+    return value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recover", [False, True])
+@pytest.mark.parametrize("activity", [_echo_activity, _async_echo_activity], ids=["sync", "async"])
+async def test_worker_abandons_failed_activity_before_closing_retired_channel(monkeypatch, activity, recover):
+    """An activity whose input payload can't be downloaded is abandoned through its
+    channel before that channel, retired by a reconnect, is closed."""
+    worker = TaskHubGrpcWorker(
+        concurrency_options=ConcurrencyOptions(
+            maximum_concurrent_activity_work_items=1,
+            maximum_thread_pool_workers=1,
+        ),
+        resiliency_options=GrpcWorkerResiliencyOptions(reconnect_on_unconfirmed_outcome=recover),
+    )
+    monkeypatch.setattr(worker._shutdown, "wait", lambda timeout: False)
+
+    worker._registry.add_named_activity("test_activity", activity)
+
+    reconnected = Event()
+
+    def fail_payload_download(req, store):
+        # Fail only once the reconnect has retired the work item's channel.
+        assert reconnected.wait(timeout=5.0)
+        raise RuntimeError("payload download failed")
+
+    worker._payload_store = MagicMock()
+    monkeypatch.setattr(
+        "durabletask.worker.payload_helpers.deexternalize_payloads", fail_payload_download)
+
+    created_channels = []
+
+    def get_grpc_channel(*args, **kwargs):
+        channel = MagicMock(name=f"channel-{len(created_channels) + 1}")
+        created_channels.append(channel)
+        return channel
+
+    channel_open_when_abandoned = []
+    first_stub = MagicMock()
+    first_stub.GetWorkItems.return_value = FakeResponseStream(items=[_make_activity_work_item()])
+    first_stub.AbandonTaskActivityWorkItem.side_effect = (
+        lambda request: channel_open_when_abandoned.append(not created_channels[0].close.called)
+    )
+
+    stop = _cancel_after_shutdown(worker)
+
+    def reconnect(*args, **kwargs):
+        reconnected.set()
+        stop()
+
+    second_stub = MagicMock()
+    second_stub.GetWorkItems.side_effect = reconnect
+
+    stubs = [first_stub, second_stub]
+    monkeypatch.setattr("durabletask.worker.shared.get_grpc_channel", get_grpc_channel)
+    monkeypatch.setattr("durabletask.worker.stubs.TaskHubSidecarServiceStub", lambda channel: stubs.pop(0))
+
+    await asyncio.wait_for(worker._async_run_loop(), timeout=5.0)
+
+    assert channel_open_when_abandoned == [True]
+    first_stub.CompleteActivityTask.assert_not_called()
+    created_channels[0].close.assert_called_once()
 
 
 @pytest.mark.asyncio
