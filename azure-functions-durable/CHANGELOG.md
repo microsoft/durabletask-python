@@ -35,15 +35,6 @@ Release coordination requires the corrected core replay-safe retry-timeout
 behavior before this provider feature is published; version and dependency
 minimum updates belong in the dedicated release PR.
 
-CHANGED
-
-- With the corresponding core SDK update, `RetryPolicy.max_retry_interval`
-defaults to one hour or `first_retry_interval`, whichever is longer. Pass
-`max_retry_interval=None` to keep uncapped delays. In-flight retries with
-backoff delays beyond the new cap can replay differently or fail with
-`NonDeterminismError`, including in apps that use Durable Task Scheduler; see
-the [core upgrade warning](../CHANGELOG.md#unreleased).
-
 FIXED
 
 - With the corresponding core SDK update, exponential backoff that exceeds

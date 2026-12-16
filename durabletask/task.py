@@ -11,8 +11,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Coroutine, Generator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from enum import Enum
-from typing import Any, Generic, Literal, TypeAlias, TypeVar, cast, overload
+from typing import Any, Generic, TypeAlias, TypeVar, cast, overload
 
 from durabletask.async_context import AsyncOrchestrationContext as AsyncOrchestrationContext
 from durabletask.entities import DurableEntity, EntityInstanceId, EntityLock, EntityContext
@@ -1006,16 +1005,6 @@ Activity: TypeAlias = Callable[[ActivityContext, TInput], TOutput]
 Entity: TypeAlias = Callable[[EntityContext, TInput], TOutput] | type[DurableEntity]
 
 
-class _DefaultMaxRetryInterval(Enum):
-    DEFAULT = 'default'
-
-    def __repr__(self) -> str:
-        return 'DEFAULT'
-
-
-_DEFAULT_MAX_RETRY_INTERVAL = timedelta(hours=1)
-
-
 class RetryPolicy:
     """Represents the retry policy for an orchestration or activity function."""
 
@@ -1023,8 +1012,7 @@ class RetryPolicy:
                  first_retry_interval: timedelta,
                  max_number_of_attempts: int,
                  backoff_coefficient: float | None = 1.0,
-                 max_retry_interval: timedelta | None | Literal[_DefaultMaxRetryInterval.DEFAULT] = (
-                     _DefaultMaxRetryInterval.DEFAULT),
+                 max_retry_interval: timedelta | None = None,
                  retry_timeout: timedelta | None = None):
         """Creates a new RetryPolicy instance.
 
@@ -1037,9 +1025,9 @@ class RetryPolicy:
         backoff_coefficient : float | None
             The backoff coefficient to use for calculating the next retry interval.
         max_retry_interval : timedelta | None
-            The maximum retry interval to use for any retry attempt. If omitted,
-            defaults to one hour or ``first_retry_interval``, whichever is longer.
-            Pass ``None`` to remove the cap.
+            The maximum retry interval to use for any retry attempt. Defaults to
+            ``None`` (uncapped); setting a cap is recommended whenever
+            ``backoff_coefficient`` is greater than 1.
         retry_timeout : timedelta | None
             The maximum amount of time to spend retrying the operation.
         """
@@ -1050,8 +1038,6 @@ class RetryPolicy:
             raise ValueError('max_number_of_attempts must be >= 1')
         if backoff_coefficient is not None and backoff_coefficient < 1:
             raise ValueError('backoff_coefficient must be >= 1')
-        if max_retry_interval is _DefaultMaxRetryInterval.DEFAULT:
-            max_retry_interval = max(_DEFAULT_MAX_RETRY_INTERVAL, first_retry_interval)
         if max_retry_interval is not None and max_retry_interval < timedelta(seconds=0):
             raise ValueError('max_retry_interval must be >= 0')
         if retry_timeout is not None and retry_timeout < timedelta(seconds=0):
