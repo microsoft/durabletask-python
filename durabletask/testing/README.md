@@ -282,6 +282,10 @@ behind the pending request when a different instance holds the target entity.
 Do not rely on an early unlock to cancel an acquisition; verify release timing
 against your deployment backend.
 
+In-memory entity lookups and list queries report queued work, including
+waiting lock requests. Durable Task Scheduler reports the live backlog in
+single-entity lookups but not in list queries.
+
 ### Best Practices
 
 1. **Use fixtures**: Create pytest fixtures to manage backend lifecycle
