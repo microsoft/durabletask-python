@@ -1140,8 +1140,7 @@ class InMemoryOrchestrationBackend(stubs.TaskHubSidecarServiceServicer):
                     continue
                 if query.HasField("lastModifiedTo") and entity.last_modified_at >= query.lastModifiedTo.ToDatetime(UTC):
                     continue
-                # Filter transient (entities with queued work)
-                if not query.includeTransient and entity.backlog_size:
+                if not query.includeTransient and entity.serialized_state is None:
                     continue
                 matching.append(entity)
 

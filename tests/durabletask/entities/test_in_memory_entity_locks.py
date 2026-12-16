@@ -230,7 +230,16 @@ def test_pending_lock_request_can_be_granted_to_replacement(backend: InMemoryOrc
             for op in batch.entityRequestV2.operationRequests] == ["first-deferred", "second-deferred"]
 
 
-def test_entity_backlog_counts_waiting_lock_requests(backend: InMemoryOrchestrationBackend):
+@pytest.mark.parametrize("state", [None, "42"])
+def test_entity_backlog_counts_waiting_lock_requests(backend: InMemoryOrchestrationBackend, state: str | None):
+    if state is not None:
+        backend.SignalEntity(pb.SignalEntityRequest(instanceId=ENTITY_ID, name="set"), Mock())
+        batch = _dispatch(backend)
+        assert batch is not None
+        backend.CompleteEntityTask(pb.EntityBatchResult(
+            completionToken=batch.completionToken, entityState=helpers.get_string_value(state),
+        ), Mock())
+
     _request_lock(backend, "owner")
     owner = _receive_grant(backend, "owner")
     _request_lock(backend, "waiter")
@@ -239,6 +248,11 @@ def test_entity_backlog_counts_waiting_lock_requests(backend: InMemoryOrchestrat
     listing = pb.QueryEntitiesRequest(query=pb.EntityQuery(includeTransient=True))
     assert backend.GetEntity(lookup, Mock()).entity.backlogQueueSize == 1
     assert [entity.backlogQueueSize for entity in backend.QueryEntities(listing, Mock()).entities] == [1]
+    default_listing = pb.QueryEntitiesRequest(query=pb.EntityQuery(includeState=True))
+    entities = backend.QueryEntities(default_listing, Mock()).entities
+    assert [(entity.serializedState.value, entity.backlogQueueSize) for entity in entities] == (
+        [(state, 1)] if state is not None else []
+    )
 
     _respond(backend, owner, _unlock_action("owner", 1))
     _receive_grant(backend, "waiter")
