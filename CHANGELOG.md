@@ -42,6 +42,13 @@ non-Task first yield scheduled its work and then failed later with an
 
 FIXED
 
+- The in-memory test backend now acquires entity locks in lock-set order
+and defers non-owner calls and signals until the target lock is released.
+Locks are owned by orchestration instance ID: a restarted instance can
+reacquire its existing lock, and cleanup preserves locks whose owner is
+still active. Entity backlog counts include waiting lock requests. By default,
+entity queries exclude entities without application state, not entities with
+queued work.
 - Exponential backoff that exceeds `max_retry_interval` no longer fails the
 orchestration with `OverflowError`; the retry continues at the configured cap.
 Instances whose retries continue past the previous overflow point cannot be
