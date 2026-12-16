@@ -284,6 +284,13 @@ Orchestrations can specify retry policies for activities and sub-orchestrations.
 control how many times and how frequently an activity or sub-orchestration will be retried in the
 event of a transient error.
 
+> [!NOTE]
+> Unlike the .NET and JavaScript Durable Task SDKs, which cap retry delays at one hour by default,
+> `RetryPolicy.max_retry_interval` defaults to `None`, so exponential backoff grows without bound.
+> Set `max_retry_interval` whenever `backoff_coefficient` is greater than 1. For new deployments,
+> set it from the start. For existing deployments, change a policy only when no running
+> orchestration instance uses it, because changing the cap changes retry timers during replay.
+
 ### Replay-safe logging
 
 Orchestrator functions replay their history each time they are resumed,

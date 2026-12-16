@@ -42,6 +42,11 @@ non-Task first yield scheduled its work and then failed later with an
 
 FIXED
 
+- Exponential backoff that exceeds `max_retry_interval` no longer fails the
+orchestration with `OverflowError`; the retry continues at the configured cap.
+Instances whose retries continue past the previous overflow point cannot be
+replayed by earlier SDK versions, so keep them on upgraded workers until they
+complete, including during a rollback.
 - Async gRPC clients now recreate SDK-owned channels after consecutive transport
 failures. A pending call or local cancellation does not reset the failure count,
 and a long-poll timeout does not trigger recovery. Active calls drain on the

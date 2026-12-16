@@ -877,10 +877,20 @@ class RetryableTask(CompletableTask[T]):
         else:
             backoff_coefficient = self._retry_policy.backoff_coefficient
 
-        next_delay_f = math.pow(backoff_coefficient, self._attempt_count - 1) * self._retry_policy.first_retry_interval.total_seconds()
+        first_retry_seconds = self._retry_policy.first_retry_interval.total_seconds()
+        exponent = self._attempt_count - 1
+        try:
+            # math.pow converts its arguments, so avoid converting the coefficient when it is unused.
+            multiplier = 1.0 if exponent == 0 else math.pow(backoff_coefficient, exponent)
+            next_delay_f = multiplier * first_retry_seconds
+        except OverflowError:
+            # The uncapped delay is unrepresentable; let max_retry_interval bound it.
+            next_delay_f = math.inf if first_retry_seconds > 0 else 0.0
 
-        if self._retry_policy.max_retry_interval is not None:
-            next_delay_f = min(next_delay_f, self._retry_policy.max_retry_interval.total_seconds())
+        max_retry_interval = self._retry_policy.max_retry_interval
+        if max_retry_interval is not None and next_delay_f >= max_retry_interval.total_seconds():
+            # Return the configured cap exactly; converting it through a float can round or overflow.
+            return max_retry_interval
 
         return timedelta(seconds=next_delay_f)
 
@@ -1015,7 +1025,9 @@ class RetryPolicy:
         backoff_coefficient : float | None
             The backoff coefficient to use for calculating the next retry interval.
         max_retry_interval : timedelta | None
-            The maximum retry interval to use for any retry attempt.
+            The maximum retry interval to use for any retry attempt. Defaults to
+            ``None`` (uncapped); setting a cap is recommended whenever
+            ``backoff_coefficient`` is greater than 1.
         retry_timeout : timedelta | None
             The maximum amount of time to spend retrying the operation.
         """
@@ -1054,7 +1066,7 @@ class RetryPolicy:
 
     @property
     def max_retry_interval(self) -> timedelta | None:
-        """The maximum retry interval to use for any retry attempt."""
+        """The maximum retry interval to use for any retry attempt, or ``None`` if uncapped."""
         return self._max_retry_interval
 
     @property

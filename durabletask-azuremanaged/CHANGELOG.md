@@ -25,6 +25,8 @@ orchestrator support.
 
 FIXED
 
+- With the corresponding core SDK update, exponential backoff that exceeds
+`max_retry_interval` no longer fails the orchestration with `OverflowError`.
 - With the corresponding core SDK, `AsyncDurableTaskSchedulerClient` now
 recreates its SDK-owned channel after consecutive transport failures without
 retrying the failed call or interrupting other active RPCs. See
