@@ -47,6 +47,16 @@ and defers non-owner calls and signals until the target lock is released.
 Locks are owned by orchestration instance ID: a restarted instance can
 reacquire its existing lock, and cleanup preserves locks whose owner is
 still active. Entity backlog counts include waiting lock requests.
+- Exponential backoff that exceeds `max_retry_interval` no longer fails the
+orchestration with `OverflowError`; the retry continues at the configured cap.
+Instances whose retries continue past the previous overflow point cannot be
+replayed by earlier SDK versions, so keep them on upgraded workers until they
+complete, including during a rollback.
+- Async gRPC clients now recreate SDK-owned channels after consecutive transport
+failures. A pending call or local cancellation does not reset the failure count,
+and a long-poll timeout does not trigger recovery. Active calls drain on the
+old channel; calls without a deadline may keep it open until cancelled or the
+client is closed. See [channel recovery](docs/supported-patterns.md#grpc-client-channel-recovery).
 - gRPC clients and workers now keep one cookie jar per client or worker and replay HTTP cookies
 set by the backend, such as a load balancer's session-affinity cookie, on later calls. The jar
 learns cookies from response headers and trailers, including a cookie that the backend sets only

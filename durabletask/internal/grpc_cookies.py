@@ -48,6 +48,8 @@ class _Response:
 
 def _authority(target: str, options: Sequence[tuple[str, Any]]) -> str | None:
     """The host:port the server sees, or None when there is no host to scope cookies to."""
+    # gRPC uses the first duplicate and uses the target-name override as the
+    # default authority even on plaintext channels.
     for option in ("grpc.default_authority", "grpc.ssl_target_name_override"):
         for name, value in options:
             if name == option and isinstance(value, (str, bytes)) and value:
@@ -169,8 +171,9 @@ class _Cookies:
                 self._jar.extract_cookies(cast(Any, _Response(value)), request)
 
 
-# A virtual subclass keeps grpc.Call's abstract methods from shadowing __getattr__.
+# Virtual subclasses keep the abstract methods from shadowing __getattr__.
 @grpc.Call.register
+@grpc.Future.register
 class _LearningStream:
     """A streaming call that feeds the jar with the cookies the server sets on it.
 
@@ -186,8 +189,13 @@ class _LearningStream:
         self._finished = False
 
     def __getattr__(self, name: str) -> Any:
-        # cancel(), done(), add_done_callback() and the rest go to the real call.
         return getattr(self._call, name)
+
+    def add_done_callback(self, callback: Callable[["_LearningStream"], None]) -> None:
+        def completed(_: object) -> None:
+            callback(self)
+
+        self._call.add_done_callback(completed)
 
     def __iter__(self) -> "_LearningStream":
         return self
