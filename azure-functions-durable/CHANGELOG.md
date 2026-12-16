@@ -39,6 +39,9 @@ FIXED
 
 - With the corresponding core SDK update, exponential backoff that exceeds
 `max_retry_interval` no longer fails the orchestration with `OverflowError`.
+- With the corresponding core SDK, async Functions clients now recover their
+gRPC channel after consecutive transport failures without retrying the failed
+call or interrupting other active RPCs on that client.
 - With the corresponding core SDK update, activity and sub-orchestration
 `retry_timeout` decisions use replay-safe orchestration time rather than
 wall-clock time. See the [core upgrade guidance](../CHANGELOG.md#unreleased)

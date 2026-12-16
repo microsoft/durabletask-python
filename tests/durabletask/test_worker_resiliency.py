@@ -10,6 +10,7 @@ import grpc
 import pytest
 
 from durabletask.grpc_options import GrpcWorkerResiliencyOptions
+from durabletask.internal import helpers
 from durabletask.internal import orchestrator_service_pb2 as pb
 from durabletask.worker import (
     _AsyncWorkerManager,
@@ -810,9 +811,11 @@ async def test_orchestrator_uncertain_outcome_resets_only_originating_stream(mon
 
 
 @pytest.mark.asyncio
-async def test_orchestrator_delivery_failure_reconnects_live_work_item_stream(monkeypatch):
+@pytest.mark.parametrize("recover", [False, True])
+async def test_async_orchestrator_unconfirmed_failed_completion_reconnects_live_stream(monkeypatch, recover):
     worker = TaskHubGrpcWorker(
         channel=MagicMock(),
+        resiliency_options=GrpcWorkerResiliencyOptions(reconnect_on_unconfirmed_outcome=recover),
         concurrency_options=ConcurrencyOptions(
             maximum_concurrent_orchestration_work_items=1,
             maximum_thread_pool_workers=1,
@@ -821,10 +824,23 @@ async def test_orchestrator_delivery_failure_reconnects_live_work_item_stream(mo
     monkeypatch.setattr(worker._shutdown, "wait", lambda timeout: False)
     cancelled = Event()
 
+    class DispatchExit(BaseException):
+        pass
+
+    async def orchestrator(ctx, _):
+        await ctx.wait_for_external_event("go")
+        raise DispatchExit("dispatch failed")
+
+    worker.add_orchestrator(orchestrator)
+
     class LiveStream:
         def __iter__(self):
             yield pb.WorkItem(
-                orchestratorRequest=pb.OrchestratorRequest(instanceId="instance-id"),
+                orchestratorRequest=pb.OrchestratorRequest(instanceId="instance-id", newEvents=[
+                    helpers.new_orchestrator_started_event(),
+                    helpers.new_execution_started_event("orchestrator", "instance-id"),
+                    helpers.new_event_raised_event("go", None),
+                ]),
                 completionToken="original-token",
             )
             assert cancelled.wait(timeout=5), "orphaned dispatch left its stream open"
@@ -844,6 +860,11 @@ async def test_orchestrator_delivery_failure_reconnects_live_work_item_stream(mo
 
     assert cancelled.is_set()
     first_stub.CompleteOrchestratorTask.assert_called_once()
+    response = first_stub.CompleteOrchestratorTask.call_args.args[0]
+    assert response.completionToken == "original-token"
+    completion, = response.actions
+    assert completion.completeOrchestration.orchestrationStatus == pb.ORCHESTRATION_STATUS_FAILED
+    assert completion.completeOrchestration.failureDetails.errorType.endswith(".DispatchExit")
     first_stub.AbandonTaskOrchestratorWorkItem.assert_not_called()
     next_stub.GetWorkItems.assert_called_once()
 
