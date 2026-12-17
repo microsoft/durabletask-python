@@ -4,6 +4,7 @@
 import asyncio
 import inspect
 import json
+import threading
 import grpc
 import pytest
 from collections import namedtuple
@@ -308,8 +309,8 @@ def install_resilient_test_stubs(client):
             await original_recreate()
             wrap_if_needed()
     else:
-        def wrapped_recreate():
-            original_recreate()
+        def wrapped_recreate(*args, **kwargs):
+            original_recreate(*args, **kwargs)
             wrap_if_needed()
 
     client._maybe_recreate_channel = wrapped_recreate
@@ -648,7 +649,7 @@ def test_client_stores_resiliency_options_for_recreation():
     channel_options = GrpcChannelOptions(max_receive_message_length=1234)
     interceptors = [DefaultClientInterceptorImpl(METADATA)]
     with (
-        patch("durabletask.client.shared.get_grpc_channel", return_value=MagicMock()),
+        patch("durabletask.client.shared.get_grpc_channel", return_value=MagicMock()) as mock_get_channel,
         patch("durabletask.client.stubs.TaskHubSidecarServiceStub", return_value=MagicMock()),
     ):
         client = TaskHubGrpcClient(
@@ -662,8 +663,12 @@ def test_client_stores_resiliency_options_for_recreation():
     assert client._host_address == "localhost:4001"
     assert client._secure_channel is True
     assert client._channel_options is channel_options
-    # The resiliency interceptor is prepended automatically; user interceptors follow.
-    assert client._interceptors == [client._resiliency_interceptor, *interceptors]
+    # The resiliency interceptor is prepended per channel; user interceptors and
+    # the shared cookie jar follow.
+    channel_interceptors = mock_get_channel.call_args.kwargs["interceptors"]
+    assert len(channel_interceptors) == 3
+    assert channel_interceptors[:2] == [client._resiliency_interceptor, *interceptors]
+    assert isinstance(channel_interceptors[2], CookieInterceptor)
 
 
 def test_sync_client_recreates_sdk_owned_channel_with_original_transport_inputs():
@@ -703,6 +708,7 @@ def test_sync_client_recreates_sdk_owned_channel_with_original_transport_inputs(
             ),
         )
         install_resilient_test_stubs(client)
+        first_interceptor = client._resiliency_interceptor
         with pytest.raises(FakeRpcError):
             client.get_orchestration_state("abc")
         # Fire-and-forget recreate runs on a daemon thread; wait for it to
@@ -711,18 +717,19 @@ def test_sync_client_recreates_sdk_owned_channel_with_original_transport_inputs(
         client.get_orchestration_state("abc")
 
     # The cookie interceptor goes last and the same one is reused on recreation,
-    # so the jar survives a new channel.
+    # so the jar survives a new channel, while the resiliency interceptor is
+    # fresh per channel.
     cookies = client._channel_interceptors[-1]
     assert isinstance(cookies, CookieInterceptor)
-    expected_channel_call = call(
-        host_address=host_address,
-        secure_channel=True,
-        interceptors=[client._resiliency_interceptor, *interceptors, cookies],
-        channel_options=channel_options,
-    )
+    assert first_interceptor is not client._resiliency_interceptor
     assert mock_get_channel.call_args_list == [
-        expected_channel_call,
-        expected_channel_call,
+        call(
+            host_address=host_address,
+            secure_channel=True,
+            interceptors=[observer, *interceptors, cookies],
+            channel_options=channel_options,
+        )
+        for observer in (first_interceptor, client._resiliency_interceptor)
     ]
     assert client._channel is second_channel
     mock_timer.assert_called_once()
@@ -1047,12 +1054,15 @@ def test_sync_client_recreate_cooldown_prevents_immediate_repeated_recreation():
             ),
         )
         install_resilient_test_stubs(client)
+        first_interceptor = client._resiliency_interceptor
         with pytest.raises(FakeRpcError):
             client.get_orchestration_state("abc")
         # Wait for the fire-and-forget recreate to complete before asserting
         # the channel was swapped.
         await_sync_recreate(client)
         assert client._channel is second_channel
+        second_interceptor = client._resiliency_interceptor
+        assert second_interceptor is not first_interceptor
         assert mock_get_channel.call_count == 2
 
         with pytest.raises(FakeRpcError):
@@ -1070,16 +1080,15 @@ def test_sync_client_recreate_cooldown_prevents_immediate_repeated_recreation():
 
     cookies = client._channel_interceptors[-1]
     assert isinstance(cookies, CookieInterceptor)
-    expected_channel_call = call(
-        host_address=HOST_ADDRESS,
-        secure_channel=False,
-        interceptors=[client._resiliency_interceptor, cookies],
-        channel_options=None,
-    )
+    assert client._resiliency_interceptor is not second_interceptor
     assert mock_get_channel.call_args_list == [
-        expected_channel_call,
-        expected_channel_call,
-        expected_channel_call,
+        call(
+            host_address=HOST_ADDRESS,
+            secure_channel=False,
+            interceptors=[observer, cookies],
+            channel_options=None,
+        )
+        for observer in (first_interceptor, second_interceptor, client._resiliency_interceptor)
     ]
     assert mock_timer.call_count == 2
     first_timer_call, second_timer_call = mock_timer.call_args_list
@@ -1138,6 +1147,385 @@ def test_sync_client_resets_failure_tracking_after_application_error():
         with pytest.raises(FakeRpcError):
             client.get_orchestration_state("abc")
         assert client._client_failure_tracker.consecutive_failures == 0
+
+
+def test_sync_client_ignores_late_success_from_retired_channel():
+    first_channel = MagicMock(name="first-channel")
+    second_channel = MagicMock(name="second-channel")
+    third_channel = MagicMock(name="third-channel")
+    first_stub = MagicMock()
+    second_stub = MagicMock()
+    third_stub = MagicMock()
+
+    call1_started = threading.Event()
+    call1_release = threading.Event()
+    first_calls = 0
+    first_calls_lock = threading.Lock()
+
+    def first_get_instance(_request):
+        nonlocal first_calls
+        with first_calls_lock:
+            first_calls += 1
+            call_num = first_calls
+        if call_num == 1:
+            call1_started.set()
+            assert call1_release.wait(timeout=5.0)
+            return MagicMock(exists=False)
+        raise FakeRpcError(grpc.StatusCode.UNAVAILABLE)
+
+    first_stub.GetInstance.side_effect = first_get_instance
+    second_stub.GetInstance.side_effect = [
+        FakeRpcError(grpc.StatusCode.UNAVAILABLE),
+        FakeRpcError(grpc.StatusCode.UNAVAILABLE),
+    ]
+
+    with (
+        patch(
+            "durabletask.client.shared.get_grpc_channel",
+            side_effect=[first_channel, second_channel, third_channel],
+        ),
+        patch(
+            "durabletask.client.stubs.TaskHubSidecarServiceStub",
+            side_effect=[first_stub, second_stub, third_stub],
+        ),
+        patch("threading.Timer", side_effect=[MagicMock(), MagicMock()]),
+    ):
+        client = TaskHubGrpcClient(
+            resiliency_options=GrpcClientResiliencyOptions(
+                channel_recreate_failure_threshold=2,
+                min_recreate_interval_seconds=0.0,
+            )
+        )
+        install_resilient_test_stubs(client)
+
+        errors: list[BaseException] = []
+        results: list[object] = []
+
+        def run_overlapping_call():
+            try:
+                results.append(client.get_orchestration_state("late-ok"))
+            except BaseException as exc:  # pragma: no cover - diagnostic capture
+                errors.append(exc)
+
+        thread = threading.Thread(target=run_overlapping_call)
+        thread.start()
+        assert call1_started.wait(timeout=5.0)
+
+        for _ in range(2):
+            with pytest.raises(FakeRpcError):
+                client.get_orchestration_state("abc")
+        await_sync_recreate(client)
+        assert client._channel is second_channel
+
+        with pytest.raises(FakeRpcError):
+            client.get_orchestration_state("abc")
+        assert client._channel is second_channel
+
+        # Finishing the retired channel's call must not clear the new channel's streak.
+        call1_release.set()
+        thread.join(timeout=5.0)
+        assert not thread.is_alive()
+        assert not errors
+        assert results == [None]
+        assert client._client_failure_tracker.consecutive_failures == 1
+
+        with pytest.raises(FakeRpcError):
+            client.get_orchestration_state("abc")
+        await_sync_recreate(client)
+        assert client._channel is third_channel
+        client.close()
+
+
+def test_sync_client_ignores_late_failure_from_retired_channel():
+    first_channel = MagicMock(name="first-channel")
+    second_channel = MagicMock(name="second-channel")
+    third_channel = MagicMock(name="third-channel")
+    first_stub = MagicMock()
+    second_stub = MagicMock()
+    third_stub = MagicMock()
+
+    call1_started = threading.Event()
+    call1_release = threading.Event()
+    first_calls = 0
+    first_calls_lock = threading.Lock()
+
+    def first_get_instance(_request):
+        nonlocal first_calls
+        with first_calls_lock:
+            first_calls += 1
+            call_num = first_calls
+        if call_num == 1:
+            call1_started.set()
+            assert call1_release.wait(timeout=5.0)
+        raise FakeRpcError(grpc.StatusCode.UNAVAILABLE)
+
+    first_stub.GetInstance.side_effect = first_get_instance
+    second_stub.GetInstance.side_effect = FakeRpcError(grpc.StatusCode.UNAVAILABLE)
+
+    with (
+        patch(
+            "durabletask.client.shared.get_grpc_channel",
+            side_effect=[first_channel, second_channel, third_channel],
+        ) as mock_get_channel,
+        patch(
+            "durabletask.client.stubs.TaskHubSidecarServiceStub",
+            side_effect=[first_stub, second_stub, third_stub],
+        ),
+        patch("threading.Timer", return_value=MagicMock()),
+    ):
+        client = TaskHubGrpcClient(
+            resiliency_options=GrpcClientResiliencyOptions(
+                channel_recreate_failure_threshold=2,
+                min_recreate_interval_seconds=0.0,
+            )
+        )
+        install_resilient_test_stubs(client)
+
+        errors: list[BaseException] = []
+
+        def run_overlapping_call():
+            try:
+                client.get_orchestration_state("late-fail")
+            except BaseException as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=run_overlapping_call)
+        thread.start()
+        assert call1_started.wait(timeout=5.0)
+
+        for _ in range(2):
+            with pytest.raises(FakeRpcError):
+                client.get_orchestration_state("abc")
+        await_sync_recreate(client)
+        assert client._channel is second_channel
+
+        with pytest.raises(FakeRpcError):
+            client.get_orchestration_state("abc")
+        assert client._client_failure_tracker.consecutive_failures == 1
+
+        # Late failure from the retired channel must neither advance nor trigger recreate.
+        call1_release.set()
+        thread.join(timeout=5.0)
+        assert not thread.is_alive()
+        assert len(errors) == 1 and isinstance(errors[0], FakeRpcError)
+        if client._recreate_thread is not None:
+            client._recreate_thread.join(timeout=5.0)
+        assert mock_get_channel.call_count == 2
+        assert client._channel is second_channel
+        assert client._client_failure_tracker.consecutive_failures == 1
+        client.close()
+
+
+def test_sync_client_ignores_late_threshold_crossing_from_retired_channel():
+    first_channel = MagicMock(name="first-channel")
+    second_channel = MagicMock(name="second-channel")
+    third_channel = MagicMock(name="third-channel")
+    first_stub = MagicMock()
+    second_stub = MagicMock()
+    third_stub = MagicMock()
+
+    call1_started = threading.Event()
+    call1_release = threading.Event()
+    first_calls = 0
+    first_calls_lock = threading.Lock()
+
+    def first_get_instance(_request):
+        nonlocal first_calls
+        with first_calls_lock:
+            first_calls += 1
+            call_num = first_calls
+        if call_num == 1:
+            call1_started.set()
+            assert call1_release.wait(timeout=5.0)
+        raise FakeRpcError(grpc.StatusCode.UNAVAILABLE)
+
+    first_stub.GetInstance.side_effect = first_get_instance
+
+    with (
+        patch(
+            "durabletask.client.shared.get_grpc_channel",
+            side_effect=[first_channel, second_channel, third_channel],
+        ) as mock_get_channel,
+        patch(
+            "durabletask.client.stubs.TaskHubSidecarServiceStub",
+            side_effect=[first_stub, second_stub, third_stub],
+        ),
+        patch("threading.Timer", return_value=MagicMock()),
+    ):
+        client = TaskHubGrpcClient(
+            resiliency_options=GrpcClientResiliencyOptions(
+                channel_recreate_failure_threshold=1,
+                min_recreate_interval_seconds=0.0,
+            )
+        )
+        install_resilient_test_stubs(client)
+
+        errors: list[BaseException] = []
+
+        def run_overlapping_call():
+            try:
+                client.get_orchestration_state("late-threshold")
+            except BaseException as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=run_overlapping_call)
+        thread.start()
+        assert call1_started.wait(timeout=5.0)
+
+        with pytest.raises(FakeRpcError):
+            client.get_orchestration_state("abc")
+        await_sync_recreate(client)
+        assert client._channel is second_channel
+
+        call1_release.set()
+        thread.join(timeout=5.0)
+        assert not thread.is_alive()
+        assert len(errors) == 1 and isinstance(errors[0], FakeRpcError)
+        if client._recreate_thread is not None:
+            client._recreate_thread.join(timeout=5.0)
+        assert mock_get_channel.call_count == 2
+        assert client._channel is second_channel
+        client.close()
+
+
+def test_sync_client_recreates_on_first_failure_when_monotonic_clock_near_zero():
+    first_channel = MagicMock(name="first-channel")
+    second_channel = MagicMock(name="second-channel")
+    third_channel = MagicMock(name="third-channel")
+    first_stub = MagicMock()
+    second_stub = MagicMock()
+    third_stub = MagicMock()
+    first_stub.GetInstance.side_effect = FakeRpcError(grpc.StatusCode.UNAVAILABLE)
+    second_stub.GetInstance.side_effect = [
+        FakeRpcError(grpc.StatusCode.UNAVAILABLE),
+        FakeRpcError(grpc.StatusCode.UNAVAILABLE),
+    ]
+
+    with (
+        patch(
+            "durabletask.client.shared.get_grpc_channel",
+            side_effect=[first_channel, second_channel, third_channel],
+        ) as mock_get_channel,
+        patch(
+            "durabletask.client.stubs.TaskHubSidecarServiceStub",
+            side_effect=[first_stub, second_stub, third_stub],
+        ),
+        patch("durabletask.client.time.monotonic", side_effect=[0.5, 1.0, 31.0]),
+        patch("threading.Timer", side_effect=[MagicMock(), MagicMock()]),
+    ):
+        client = TaskHubGrpcClient(
+            resiliency_options=GrpcClientResiliencyOptions(
+                channel_recreate_failure_threshold=1,
+                min_recreate_interval_seconds=30.0,
+            )
+        )
+        install_resilient_test_stubs(client)
+
+        with pytest.raises(FakeRpcError):
+            client.get_orchestration_state("abc")
+        await_sync_recreate(client)
+        assert client._channel is second_channel
+        assert mock_get_channel.call_count == 2
+
+        with pytest.raises(FakeRpcError):
+            client.get_orchestration_state("abc")
+        await_sync_recreate(client)
+        assert client._channel is second_channel
+        assert mock_get_channel.call_count == 2
+
+        with pytest.raises(FakeRpcError):
+            client.get_orchestration_state("abc")
+        await_sync_recreate(client)
+        assert client._channel is third_channel
+        assert mock_get_channel.call_count == 3
+        client.close()
+
+
+def test_sync_client_single_flight_and_stale_interceptor_isolation():
+    first_channel = MagicMock(name="first-channel")
+    second_channel = MagicMock(name="second-channel")
+    third_channel = MagicMock(name="third-channel")
+    first_stub = MagicMock()
+    second_stub = MagicMock()
+    third_stub = MagicMock()
+    first_stub.GetInstance.side_effect = FakeRpcError(grpc.StatusCode.UNAVAILABLE)
+    second_stub.GetInstance.side_effect = FakeRpcError(grpc.StatusCode.UNAVAILABLE)
+
+    recreate_started = threading.Event()
+    allow_recreate = threading.Event()
+    channel_calls = 0
+
+    def get_channel_side_effect(**_kwargs):
+        nonlocal channel_calls
+        channel_calls += 1
+        if channel_calls == 1:
+            return first_channel
+        if channel_calls == 2:
+            recreate_started.set()
+            assert allow_recreate.wait(timeout=5.0)
+            return second_channel
+        return third_channel
+
+    with (
+        patch(
+            "durabletask.client.shared.get_grpc_channel",
+            side_effect=get_channel_side_effect,
+        ) as mock_get_channel,
+        patch(
+            "durabletask.client.stubs.TaskHubSidecarServiceStub",
+            side_effect=[first_stub, second_stub, third_stub],
+        ),
+        patch("threading.Timer", side_effect=[MagicMock(), MagicMock()]),
+    ):
+        client = TaskHubGrpcClient(
+            resiliency_options=GrpcClientResiliencyOptions(
+                channel_recreate_failure_threshold=1,
+                min_recreate_interval_seconds=0.0,
+            )
+        )
+        install_resilient_test_stubs(client)
+        first_interceptor = client._resiliency_interceptor
+        assert first_interceptor is not None
+
+        # First failure starts the recreate thread; block it before swapping.
+        with pytest.raises(FakeRpcError):
+            client.get_orchestration_state("trigger")
+        assert recreate_started.wait(timeout=5.0)
+
+        # Concurrent failures on the old channel while recreate is in flight must
+        # single-flight onto the existing recreate thread.
+        barrier = threading.Barrier(4)
+        worker_errors: list[BaseException] = []
+
+        def fail_concurrently():
+            try:
+                barrier.wait(timeout=5.0)
+                client.get_orchestration_state("concurrent")
+            except FakeRpcError:
+                pass
+            except BaseException as exc:  # pragma: no cover - diagnostic capture
+                worker_errors.append(exc)
+
+        threads = [threading.Thread(target=fail_concurrently) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5.0)
+            assert not thread.is_alive()
+        assert not worker_errors
+
+        allow_recreate.set()
+        await_sync_recreate(client)
+        assert client._channel is second_channel
+        assert mock_get_channel.call_count == 2
+
+        # Direct stale-source recreate schedules (as if a thread raced past
+        # interceptor dispatch before channel swap) must also be ignored.
+        client._schedule_recreate(first_interceptor)
+        client._maybe_recreate_channel(first_interceptor)
+        assert client._channel is second_channel
+        assert mock_get_channel.call_count == 2
+        client.close()
 
 
 @pytest.mark.asyncio

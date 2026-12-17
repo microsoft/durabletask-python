@@ -25,6 +25,11 @@ orchestrator support.
 
 FIXED
 
+- With the corresponding core SDK, `DurableTaskSchedulerClient` isolates channel
+recovery failure tracking and triggers per SDK-owned channel so retired channels
+cannot affect the active channel, and applies replacement cooldown only after
+the first channel replacement. See
+[channel recovery](../docs/supported-patterns.md#grpc-client-channel-recovery).
 - With the corresponding core SDK update, exponential backoff that exceeds
 `max_retry_interval` no longer fails the orchestration with `OverflowError`.
 - With the corresponding core SDK, `AsyncDurableTaskSchedulerClient` now
