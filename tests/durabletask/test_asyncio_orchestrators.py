@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import ROUND_CEILING, Decimal, localcontext
 from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from weakref import ReferenceType, ref
@@ -33,6 +34,13 @@ from tests.durabletask.test_coroutine_orchestrators import (
     _execute,  # pyright: ignore[reportPrivateUsage]
     _start,  # pyright: ignore[reportPrivateUsage]
 )
+
+
+def _python_with_test_imports(code: str, *args: str) -> list[str]:
+    repo_root = str(Path(__file__).resolve().parents[2])
+    # Append the checkout so it does not take precedence over an installed wheel.
+    setup = f"import sys\nsys.path.append({repo_root!r})\n"
+    return [sys.executable, "-c", setup + code, *args]
 
 
 @pytest.mark.parametrize("fail_branch", [False, True])
@@ -834,7 +842,7 @@ assert json.loads(result.result.value) == "joined"
 """
     for seed in ("0", "999"):
         process = subprocess.run(
-            [sys.executable, "-c", code], input=payload, capture_output=True, text=True,
+            _python_with_test_imports(code), input=payload, capture_output=True, text=True,
             env={**os.environ, "PYTHONHASHSEED": seed}, timeout=30)
         assert process.returncode == 0, process.stdout + process.stderr
 
@@ -1438,7 +1446,7 @@ else:
 assert any("Async cleanup did not quiesce" in message for message in warnings), warnings
 """
     process = subprocess.run(
-        [sys.executable, "-c", code, control or "none"],
+        _python_with_test_imports(code, control or "none"),
         capture_output=True, text=True, timeout=30)
     assert process.returncode == 0, process.stdout + process.stderr
 
