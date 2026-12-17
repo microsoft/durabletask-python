@@ -7,6 +7,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+## v1.14.0
+
 ADDED
 
 - Added public `OrchestrationIdReusePolicy` with typed deduplication statuses for
@@ -14,13 +16,9 @@ synchronous and asynchronous orchestration scheduling, including legacy
 `OrchestrationStatus.CANCELED`. Omission preserves backend defaults; existing
 protobuf policies remain supported. See [ID reuse](docs/features.md#orchestration-id-reuse).
 - Added `async def` orchestrators in preview; their API and replay behavior may
-change before general availability. They receive an `AsyncOrchestrationContext`
-whose durable operations are cold coroutines, support durable asyncio timers
-and ordered composition such as `asyncio.gather`, `asyncio.TaskGroup`, and
-`asyncio.timeout`, and offer event waits with owned cancellation and timeouts.
-`as_task_context()` and `Task.wait()` interoperate with eager durable task
-handles. Pass `return_type` to type and reconstruct async sub-orchestration
-results. `asyncio.wait` and `asyncio.as_completed` are not supported.
+change before general availability. They use `AsyncOrchestrationContext` with
+cold durable operations, durable timers, and supported asyncio composition.
+See the [async contract](docs/async-orchestrators.md) for supported operations.
 
 > [!WARNING]
 > Async cleanup can run at every dispatch, including suspension; it is not
@@ -42,13 +40,9 @@ non-Task first yield scheduled its work and then failed later with an
 
 FIXED
 
-- The in-memory test backend now acquires entity locks in lock-set order
-and defers non-owner calls and signals until the target lock is released.
-Locks are owned by orchestration instance ID: a restarted instance can
-reacquire its existing lock, and cleanup preserves locks whose owner is
-still active. Entity backlog counts include waiting lock requests. By default,
-entity queries exclude entities without application state, not entities with
-queued work.
+- The in-memory test backend now enforces entity locks, deferring non-owner
+calls and signals until locks are released. Entity backlog counts include
+waiting lock requests, and default queries exclude entities without state.
 - Exponential backoff that exceeds `max_retry_interval` no longer fails the
 orchestration with `OverflowError`; the retry continues at the configured cap.
 Instances whose retries continue past the previous overflow point cannot be
@@ -59,22 +53,17 @@ failures. A pending call or local cancellation does not reset the failure count,
 and a long-poll timeout does not trigger recovery. Active calls drain on the
 old channel; calls without a deadline may keep it open until cancelled or the
 client is closed. See [channel recovery](docs/supported-patterns.md#grpc-client-channel-recovery).
-- gRPC clients and workers now keep one cookie jar per client or worker and replay HTTP cookies
-set by the backend, such as a load balancer's session-affinity cookie, on later calls. The jar
-learns cookies from response headers and trailers, including a cookie that the backend sets only
-on the work-item stream. It is shared across the channels and reconnects of one client or worker,
-so follow-up calls can reach the same backend node. The jar keeps at most 20 cookies of 4096 bytes
-each. Caller cookies are sent unchanged and take precedence. The SDK skips learned cookies that
-would take the combined Cookie value over 4096 bytes. Cookie storage stays bounded as paths and
-domains change, and domain cookies follow the channel's effective authority, including a TLS
-target-name override. Async client interceptors can still cancel a pending long poll and use
-either `read()` or async iteration on history streams. Caller-provided channels are unchanged.
+- SDK-created gRPC channels now replay backend cookies across client and worker
+calls and reconnects, enabling session affinity. Caller cookies take precedence;
+storage and replay are bounded, and caller-provided channels are unchanged.
 - gRPC workers can opt into stream recovery for unconfirmed activity, entity,
 and orchestration outcomes on backends that release deliveries on disconnect.
 See [worker stream recovery](docs/supported-patterns.md#grpc-worker-stream-recovery).
 - Python SDK spans now use the `Microsoft.DurableTask` OpenTelemetry instrumentation
 scope. Update queries, dashboards, and collector filters that use the previous
 `durabletask` scope.
+- When scheduling an orchestration without an instance ID, the OpenTelemetry
+producer span now records the ID actually sent to the backend.
 - Activity and sub-orchestration `retry_timeout` decisions now use replay-safe
 orchestration time, preventing retries from expiring solely because history is
 replayed later. Retry calculations also accept timezone-aware timestamps.
