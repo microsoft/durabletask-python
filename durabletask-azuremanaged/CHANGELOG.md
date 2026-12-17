@@ -7,51 +7,56 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+## v1.14.0
+
 ADDED
 
-- With the corresponding core SDK release, synchronous and asynchronous clients
+- Synchronous and asynchronous clients
 accept public `OrchestrationIdReusePolicy` values to control duplicate instance
 IDs without changing backend defaults. See [ID reuse](../docs/features.md#orchestration-id-reuse).
-Core release and dependency minimum updates are coordinated in the dedicated release PR.
-- With the corresponding core SDK, `DurableTaskSchedulerWorker` accepts
+- `DurableTaskSchedulerWorker` accepts
 `async def` orchestrators in preview, with an automatically supplied async
 context, cold durable operations, and supported asyncio composition. The API
-and replay behavior may change before general availability. Event waits support
-owned cancellation and timeouts; remote operations are not cancelled by local
-waiter cancellation.
-See the [async contract](../docs/async-orchestrators.md) for dispatch cleanup
-and replay/upgrade precautions. Requires a `durabletask` release with async
-orchestrator support.
+and replay behavior may change before general availability. See the
+[async contract](../docs/async-orchestrators.md) for supported operations, dispatch cleanup
+and replay/upgrade precautions.
+
+CHANGED
+
+- Updated the minimum `durabletask` dependency to v1.14.0, including the
+`azure-blob-payloads` extra.
+- Generator orchestrators that first yield a non-task now fail on their first
+dispatch with `TypeError` rather than remaining pending or failing later.
 
 FIXED
 
-- With the corresponding core SDK update, exponential backoff that exceeds
-`max_retry_interval` no longer fails the orchestration with `OverflowError`.
-- With the corresponding core SDK, `AsyncDurableTaskSchedulerClient` now
+- Exponential backoff that exceeds `max_retry_interval` no longer fails the
+orchestration with `OverflowError`. See the [core upgrade guidance](../CHANGELOG.md#v1140)
+for rollback precautions.
+- `AsyncDurableTaskSchedulerClient` now
 recreates its SDK-owned channel after consecutive transport failures without
 retrying the failed call or interrupting other active RPCs. See
 [channel recovery](../docs/supported-patterns.md#grpc-client-channel-recovery).
-- With the corresponding core SDK, Scheduler clients and workers replay backend affinity
-cookies on SDK-created channels. Caller cookies take precedence and count toward the
-4 KiB cookie replay limit. Cookie storage remains bounded under churn, and cookies follow
-the configured gRPC authority. Async client interceptors retain live call cancellation
-and stream reads. See the [core changelog](../CHANGELOG.md#unreleased).
-- After upgrading both core and the Scheduler provider, workers automatically
+- Scheduler clients and workers replay backend affinity cookies on SDK-created
+channels. Caller cookies take precedence; see the [core changelog](../CHANGELOG.md#v1140).
+- Workers automatically
 reconnect when a completion or abandonment cannot be confirmed, so work is not
 left assigned to an otherwise healthy stream. Older workers keep their previous
 behavior during rollout. Running activities can overlap redelivery after the
 drain timeout. See [worker stream recovery](../docs/supported-patterns.md#grpc-worker-stream-recovery).
-- With the corresponding core `durabletask` SDK update, Azure Managed spans use
+- Azure Managed spans use
 the `Microsoft.DurableTask` OpenTelemetry instrumentation scope. Update queries,
 dashboards, and collector filters that match the previous `durabletask` scope.
-- With the corresponding core SDK update, activity and sub-orchestration
+- When an orchestration is scheduled without an instance ID, its OpenTelemetry
+producer span now records the ID actually sent to the backend.
+- Activity and sub-orchestration
 `retry_timeout` decisions use replay-safe orchestration time rather than
-wall-clock time. See the [core upgrade guidance](../CHANGELOG.md#unreleased)
+wall-clock time. See the [core upgrade guidance](../CHANGELOG.md#v1140)
 for histories that recorded timeout failures under the previous behavior.
-- With the corresponding core `durabletask` SDK update, type discovery now recognizes
+- Type discovery now recognizes
 `dict`, `Mapping`, and `tuple` container annotations wrapping reconstructable types,
 automatically reconstructing recorded inputs and inferred activity results into typed model
-instances. See the [core upgrade warning](../CHANGELOG.md#unreleased) for replay-breaking
+instances. See the [core upgrade warning](../CHANGELOG.md#v1140) for replay-breaking
 guidance and dependency pinning recommendations.
 
 ## v1.13.1

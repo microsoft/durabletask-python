@@ -7,44 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## v2.0.0rc6
+
 ADDED
 
-- With the corresponding core SDK release, Functions-bound synchronous and
+- Functions-bound synchronous and
 asynchronous clients accept public `OrchestrationIdReusePolicy` values through
 `schedule_new_orchestration()`, preserving backend defaults when omitted.
-See [ID reuse](../docs/features.md#orchestration-id-reuse). Core release and
-dependency minimum updates are coordinated in the dedicated release PR.
+See [ID reuse](../docs/features.md#orchestration-id-reuse).
 - A best-effort background check warns when a Function App's requirements allow
 a future major version, which may introduce replay-breaking changes.
 - Added `async def` orchestrators in preview, with the core two-argument shape,
 `async def orchestrator(ctx: task.AsyncOrchestrationContext, input)`, and
 `df.call_http()` for durable HTTP requests from durabletask orchestration
 contexts. The async orchestrator API and replay behavior may change before
-general availability. `async def` orchestrators that cannot be called with
-`(ctx, input)`, including those with fewer than two positional parameters, are
-not supported and raise `TypeError` when registered.
-Requires a `durabletask` release with async orchestrator support. See the
-[async contract](../docs/async-orchestrators.md) for dispatch cleanup and
-replay/upgrade precautions.
+general availability. See the [async contract](../docs/async-orchestrators.md)
+for supported operations, dispatch cleanup, and replay/upgrade precautions.
 - Added opt-in `HttpRetryOptions` on `context.call_http()` for durable initial
 request retries with configurable timing and status selection. Empty or omitted
 status lists select all non-2xx responses; exhausted retries fail the call.
 Subsequent 202 Location polls do not inherit the policy. See
 [usage and upgrade guidance](README.md#durable-http-failure-retries).
-Release coordination requires the corrected core replay-safe retry-timeout
-behavior before this provider feature is published; version and dependency
-minimum updates belong in the dedicated release PR.
+
+CHANGED
+
+- Updated the minimum `durabletask` dependency to v1.14.0.
+- Generator orchestrators that first yield a non-task now fail on their first
+dispatch with `TypeError` rather than remaining pending or failing later.
 
 FIXED
 
-- With the corresponding core SDK update, exponential backoff that exceeds
-`max_retry_interval` no longer fails the orchestration with `OverflowError`.
-- With the corresponding core SDK, async Functions clients now recover their
+- Exponential backoff that exceeds `max_retry_interval` no longer fails the
+orchestration with `OverflowError`. See the [core upgrade guidance](../CHANGELOG.md#v1140)
+for rollback precautions.
+- Async Functions clients now recover their
 gRPC channel after consecutive transport failures without retrying the failed
 call or interrupting other active RPCs on that client.
-- With the corresponding core SDK update, activity and sub-orchestration
+- Activity and sub-orchestration
 `retry_timeout` decisions use replay-safe orchestration time rather than
-wall-clock time. See the [core upgrade guidance](../CHANGELOG.md#unreleased)
+wall-clock time. See the [core upgrade guidance](../CHANGELOG.md#v1140)
 for histories that recorded timeout failures under the previous behavior.
 - Async and synchronous Functions-bound clients now propagate the calling
 function's invocation ID in gRPC metadata, enabling host client-operation log
