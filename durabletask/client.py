@@ -603,7 +603,7 @@ class TaskHubGrpcClient:
                 return
             old_channel = self._channel
             self._install_channel()
-            self._last_recreate_time = now
+            self._last_recreate_time = time.monotonic()
             close_timer = threading.Timer(
                 _RETIRED_CHANNEL_CLOSE_DELAY_SECONDS,
                 self._close_retired_channel,

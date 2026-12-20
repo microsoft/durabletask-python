@@ -1042,7 +1042,8 @@ def test_sync_client_recreate_cooldown_prevents_immediate_repeated_recreation():
             side_effect=[first_stub, second_stub, third_stub],
         ),
         patch(
-            "durabletask.client.time.monotonic", side_effect=[100.0, 101.0, 131.0]
+            "durabletask.client.time.monotonic",
+            side_effect=[100.0, 100.0, 101.0, 131.0, 131.0],
         ),
         patch("threading.Timer", side_effect=[timer1, timer2]) as mock_timer,
     ):
@@ -1410,7 +1411,10 @@ def test_sync_client_recreates_on_first_failure_when_monotonic_clock_near_zero()
             "durabletask.client.stubs.TaskHubSidecarServiceStub",
             side_effect=[first_stub, second_stub, third_stub],
         ),
-        patch("durabletask.client.time.monotonic", side_effect=[0.5, 1.0, 31.0]),
+        patch(
+            "durabletask.client.time.monotonic",
+            side_effect=[0.5, 0.5, 1.0, 31.0, 31.0],
+        ),
         patch("threading.Timer", side_effect=[MagicMock(), MagicMock()]),
     ):
         client = TaskHubGrpcClient(
@@ -1433,6 +1437,82 @@ def test_sync_client_recreates_on_first_failure_when_monotonic_clock_near_zero()
         assert client._channel is second_channel
         assert mock_get_channel.call_count == 2
 
+        with pytest.raises(FakeRpcError):
+            client.get_orchestration_state("abc")
+        await_sync_recreate(client)
+        assert client._channel is third_channel
+        assert mock_get_channel.call_count == 3
+        client.close()
+
+
+def test_sync_client_recreate_cooldown_starts_after_channel_install_completes():
+    first_channel = MagicMock(name="first-channel")
+    second_channel = MagicMock(name="second-channel")
+    third_channel = MagicMock(name="third-channel")
+    first_stub = MagicMock()
+    second_stub = MagicMock()
+    third_stub = MagicMock()
+    first_stub.GetInstance.side_effect = FakeRpcError(grpc.StatusCode.UNAVAILABLE)
+    second_stub.GetInstance.side_effect = [
+        FakeRpcError(grpc.StatusCode.UNAVAILABLE),
+        FakeRpcError(grpc.StatusCode.UNAVAILABLE),
+        FakeRpcError(grpc.StatusCode.UNAVAILABLE),
+    ]
+
+    clock = 0.5
+    channel_calls = 0
+
+    def get_channel_side_effect(**_kwargs):
+        nonlocal clock, channel_calls
+        channel_calls += 1
+        if channel_calls == 1:
+            return first_channel
+        if channel_calls == 2:
+            clock = 20.5
+            return second_channel
+        return third_channel
+
+    with (
+        patch(
+            "durabletask.client.shared.get_grpc_channel",
+            side_effect=get_channel_side_effect,
+        ) as mock_get_channel,
+        patch(
+            "durabletask.client.stubs.TaskHubSidecarServiceStub",
+            side_effect=[first_stub, second_stub, third_stub],
+        ),
+        patch("durabletask.client.time.monotonic", side_effect=lambda: clock),
+        patch("threading.Timer", side_effect=[MagicMock(), MagicMock()]),
+    ):
+        client = TaskHubGrpcClient(
+            resiliency_options=GrpcClientResiliencyOptions(
+                channel_recreate_failure_threshold=1,
+                min_recreate_interval_seconds=30.0,
+            )
+        )
+        install_resilient_test_stubs(client)
+
+        with pytest.raises(FakeRpcError):
+            client.get_orchestration_state("abc")
+        await_sync_recreate(client)
+        assert client._channel is second_channel
+        assert mock_get_channel.call_count == 2
+
+        clock = 31.0
+        with pytest.raises(FakeRpcError):
+            client.get_orchestration_state("abc")
+        await_sync_recreate(client)
+        assert client._channel is second_channel
+        assert mock_get_channel.call_count == 2
+
+        clock = 50.4
+        with pytest.raises(FakeRpcError):
+            client.get_orchestration_state("abc")
+        await_sync_recreate(client)
+        assert client._channel is second_channel
+        assert mock_get_channel.call_count == 2
+
+        clock = 50.5
         with pytest.raises(FakeRpcError):
             client.get_orchestration_state("abc")
         await_sync_recreate(client)
@@ -1491,6 +1571,8 @@ def test_sync_client_single_flight_and_stale_interceptor_isolation():
         with pytest.raises(FakeRpcError):
             client.get_orchestration_state("trigger")
         assert recreate_started.wait(timeout=5.0)
+        in_flight_thread = client._recreate_thread
+        assert in_flight_thread is not None and in_flight_thread.is_alive()
 
         # Concurrent failures on the old channel while recreate is in flight must
         # single-flight onto the existing recreate thread.
@@ -1513,6 +1595,8 @@ def test_sync_client_single_flight_and_stale_interceptor_isolation():
             thread.join(timeout=5.0)
             assert not thread.is_alive()
         assert not worker_errors
+        assert client._recreate_thread is in_flight_thread
+        assert in_flight_thread.is_alive()
 
         allow_recreate.set()
         await_sync_recreate(client)
