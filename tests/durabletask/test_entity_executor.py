@@ -125,6 +125,93 @@ class TestClassBasedEntityMethodDispatch:
         assert result == "5"
 
 
+class _Restricted(entities.DurableEntity):
+    constructed = 0
+
+    def __init__(self):
+        type(self).constructed += 1
+
+    def _helper(self):
+        return "helper"
+
+    @property
+    def _secret(self):
+        raise RuntimeError("getter ran")
+
+    def set_state(self, state):
+        super().set_state(state)
+
+    @entities.entity_operation
+    def _exposed(self):
+        return "exposed"
+
+    @entities.entity_operation
+    def get_state(self, intended_type=None, default=None):
+        return "overridden"
+
+    @entities.entity_operation
+    @staticmethod
+    def _static():
+        return "static"
+
+    @entities.entity_operation
+    @classmethod
+    def _class(cls):
+        return cls.__name__
+
+
+class TestEntityOperationRestrictions:
+    """Only methods intended as operations may be dispatched."""
+
+    @pytest.mark.parametrize("operation", [
+        "_helper", "_secret", "_missing", "_initialize_entity_context",
+        "__init__", "__class__", "__setattr__", "__str__",
+        "set_state", "signal_entity", "schedule_new_orchestration",
+    ])
+    def test_non_operations_are_rejected_before_construction(self, operation):
+        executor = _make_executor(_Restricted)
+        before = _Restricted.constructed
+        with pytest.raises(AttributeError, match=f"does not have operation '{operation}'"):
+            _execute(executor, "_Restricted", operation, '"input"')
+        assert _Restricted.constructed == before
+
+    @pytest.mark.parametrize("operation, expected", [
+        ("_exposed", '"exposed"'),
+        ("get_state", '"overridden"'),
+        ("_static", '"static"'),
+        ("_class", '"_Restricted"'),
+    ])
+    def test_decorated_methods_are_operations(self, operation, expected):
+        assert _execute(_make_executor(_Restricted), "_Restricted", operation) == expected
+
+    def test_undecorated_override_is_not_an_operation(self):
+        class Child(_Restricted):
+            def _exposed(self):
+                return "child"
+
+        with pytest.raises(AttributeError, match="does not have operation '_exposed'"):
+            _execute(_make_executor(Child), "Child", "_exposed")
+
+    @pytest.mark.parametrize("override", [False, True])
+    def test_delete_is_an_operation_without_decorator(self, override):
+        class Plain(entities.DurableEntity):
+            pass
+
+        class Overriding(entities.DurableEntity):
+            def delete(self, input=None):
+                super().delete()
+
+        entity = Overriding if override else Plain
+        state = StateShim(5, JsonDataConverter())
+        _make_executor(entity).execute(
+            "test-orch", entities.EntityInstanceId(entity.__name__, "key"), "delete", state, None)
+        assert state.get_state() is None
+
+    def test_decorator_rejects_properties(self):
+        with pytest.raises(TypeError, match="can only be applied to methods"):
+            entities.entity_operation(property(lambda self: None))
+
+
 class TestFunctionBasedEntityDispatch:
     """Tests for function-based entity dispatch in _EntityExecutor."""
 
@@ -145,6 +232,13 @@ class TestFunctionBasedEntityDispatch:
 
         result = executor.execute("test-orch", entity_id, "get", state, None)
         assert result == "42"
+
+    @pytest.mark.parametrize("operation", ["_private", "get_state"])
+    def test_function_entity_operation_names_are_unrestricted(self, operation):
+        def echo(ctx: entities.EntityContext, input):
+            return ctx.operation
+
+        assert _execute(_make_executor(echo), "echo", operation) == json.dumps(operation)
 
 
 class TestStateShimCoercion:

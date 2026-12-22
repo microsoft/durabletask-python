@@ -201,6 +201,34 @@ class Counter(entities.DurableEntity):
 > Note that the object properties of class-based entities may not be preserved across invocations.
 Use the derived get_state and set_state methods to access the persisted entity data.
 
+##### Entity operations
+
+Each public method that a class-based entity adds is callable as an operation. The following are not
+operations, and calling them fails with an `AttributeError`:
+
+- Methods whose names start with an underscore. Use these for internal helpers.
+- Methods defined by `DurableEntity`, such as `get_state`, `set_state`, and `signal_entity`, even
+  when overridden. The exception is [`delete`](#deleting-entities), which is always an operation.
+
+To expose one of these methods deliberately, define it on your entity with the `entity_operation`
+decorator. An override in a further subclass must be decorated again.
+
+```python
+class Counter(entities.DurableEntity):
+    def add(self, amount: int):  # Callable as "add"
+        self.set_state(self._current() + amount)
+
+    def _current(self):  # Not callable as an operation
+        return self.get_state(int, 0)
+
+    @entities.entity_operation
+    def _reset(self):  # Callable as "_reset"
+        self.set_state(0)
+```
+
+These rules do not apply to function-based entities, which receive every operation name in
+`ctx.operation`.
+
 ##### Invoking entities
 
 Entities are invoked using the `signal_entity` or `call_entity` APIs. The Durable Client only allows

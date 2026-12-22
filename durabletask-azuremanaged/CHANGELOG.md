@@ -7,6 +7,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+CHANGED
+
+- Class-based entities no longer run methods whose names start with an
+underscore, or methods defined by `DurableEntity` such as `get_state` and
+`set_state`, as entity operations. Such calls now fail with `AttributeError`;
+`delete` remains available. This requires the corresponding core SDK,
+whose `@entity_operation` decorator explicitly exposes a method.
+See [entity operations](../docs/features.md#entity-operations).
+
 FIXED
 
 - With the corresponding core SDK, `DurableTaskSchedulerClient` isolates channel

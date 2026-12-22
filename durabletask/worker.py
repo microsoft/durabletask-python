@@ -30,7 +30,7 @@ from durabletask.grpc_options import (
 )
 from durabletask.exception_properties import ExceptionPropertiesProvider
 from durabletask.entities.entity_operation_failed_exception import EntityOperationFailedException
-from durabletask.internal import helpers
+from durabletask.internal import entity_dispatch, helpers
 from durabletask.internal.entity_state_shim import StateShim
 from durabletask.internal.helpers import new_timestamp
 from durabletask.entities import DurableEntity, EntityLock, EntityInstanceId, EntityContext
@@ -3801,6 +3801,7 @@ class _EntityExecutor:
             raise EntityNotRegisteredError(
                 f"Entity function named '{entity_id.entity}' was not registered!"
             )
+        entity_dispatch.ensure_operation_allowed(fn, entity_id, operation)
 
         input_type = type_discovery.entity_input_type(fn, operation, self._data_converter) if encoded_input else None
         entity_input = self._data_converter.deserialize(encoded_input, input_type)

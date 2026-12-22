@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from typing import Any, Callable, TypeAlias, TypeVar, overload
 
 from durabletask.entities import DurableEntity, EntityContext, EntityInstanceId
-from durabletask.internal import type_discovery
+from durabletask.internal import entity_dispatch, type_discovery
 from durabletask.internal.entity_state_shim import StateShim
 import durabletask.internal.orchestrator_service_pb2 as pb
 from durabletask.serialization import DataConverter
@@ -166,7 +166,8 @@ def execute_entity(
     Raises
     ------
     AttributeError
-        If a class-based entity does not define ``operation``.
+        If a class-based entity does not define ``operation``, or defines it as
+        a method that is not exposed as an operation.
     TypeError
         If the entity or operation is not callable.
     Exception
@@ -187,6 +188,8 @@ def execute_entity(
 
     converter = DEFAULT_FUNCTIONS_DATA_CONVERTER
     entity_id = EntityInstanceId(resolved_name, entity_key)
+    entity_dispatch.ensure_operation_allowed(
+        entity_callable, entity_id, operation)
     state_shim = StateShim(state, converter)
     context = EntityContext(
         str(entity_id), operation, state_shim, entity_id, converter)

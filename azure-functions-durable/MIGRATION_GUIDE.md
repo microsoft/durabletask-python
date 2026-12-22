@@ -293,7 +293,8 @@ values. Use `get_orchestration_history` when history events are required.
 
 One-argument entity functions remain available through
 `DurableEntityContext`. Native code can use a two-argument entity function or a
-`DurableEntity` class. A class exposes each method as an entity operation:
+`DurableEntity` class. A class exposes each public method it adds as an
+[entity operation](../docs/features.md#entity-operations):
 
 ```python
 from typing import Any
