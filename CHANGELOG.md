@@ -7,6 +7,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+FIXED
+
+- Synchronous `TaskHubGrpcClient` channel recovery now isolates failure tracking and
+recreation triggers per SDK-owned channel so late outcomes from retired channels cannot
+skew or re-trigger recovery on the active channel, and measures the replacement cooldown
+from after replacement installation completes, starting at the first channel replacement. See
+[channel recovery](docs/supported-patterns.md#grpc-client-channel-recovery).
+
 ## v1.14.0
 
 ADDED

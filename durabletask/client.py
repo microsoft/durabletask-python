@@ -473,12 +473,12 @@ class TaskHubGrpcClient:
             else GrpcClientResiliencyOptions()
         )
         # Resiliency state must be initialised BEFORE the interceptor is
-        # constructed because the interceptor receives a bound reference to
-        # ``self._schedule_recreate``; any failure handled during construction
-        # of the underlying channel could otherwise observe a half-built
-        # client.
+        # constructed because each channel's interceptor receives a bound
+        # reference to ``self._schedule_recreate``; any failure handled during
+        # construction of the underlying channel could otherwise observe a
+        # half-built client.
         self._closing = False
-        self._last_recreate_time = 0.0
+        self._last_recreate_time: float | None = None
         self._recreate_lock = threading.Lock()
         self._retired_channels: dict[grpc.Channel, threading.Timer] = {}
         self._recreate_thread_lock = threading.Lock()
@@ -488,46 +488,30 @@ class TaskHubGrpcClient:
         # close / cooldown). Lets tests synchronise without polling and lets
         # ``close()`` wait deterministically for an in-flight recreate.
         self._recreate_done_event = threading.Event()
-        self._client_failure_tracker = FailureTracker(
-            threshold=self._resiliency_options.channel_recreate_failure_threshold,
-        )
-        self._resiliency_interceptor = ClientResiliencyInterceptor(
-            self._client_failure_tracker,
-            self._schedule_recreate,
-        )
+        self._resiliency_interceptor: ClientResiliencyInterceptor | None = None
+        self._client_failure_tracker: FailureTracker | None = None
         resolved_interceptors = (
             prepare_sync_interceptors(metadata, interceptors) if channel is None else interceptors
         )
-        # Defensive copy so the caller cannot later mutate the list we hold and
-        # break the resiliency wiring on a subsequent channel recreate.
-        user_interceptors = (
-            list(resolved_interceptors)
-            if resolved_interceptors is not None
-            else None
-        )
-        self._interceptors = self._compose_interceptors(user_interceptors)
-        # What the SDK builds its own channels with: the interceptors above plus
-        # one cookie jar per client, shared by every channel it creates. The jar
-        # goes last so it also sees the metadata the others add, and it is never
-        # given to a caller-provided channel.
-        self._channel_interceptors: list[shared.ClientInterceptor] = list(self._interceptors)
+        # User interceptors and the cookie jar survive channel replacement;
+        # the outer resiliency interceptor and its failure tracker do not.
+        # Defensive copy so the caller cannot later mutate the list we hold.
+        self._channel_interceptors: list[shared.ClientInterceptor] = list(resolved_interceptors or ())
+        self._channel: grpc.Channel
+        self._stub: _SyncTaskHubSidecarServiceStub
         if channel is None:
             cookies = create_cookie_interceptor(self._host_address, secure_channel, channel_options, self._logger)
             if cookies is not None:
                 self._channel_interceptors.append(cookies)
-            channel = shared.get_grpc_channel(
-                host_address=self._host_address,
-                secure_channel=secure_channel,
-                interceptors=self._channel_interceptors,
-                channel_options=channel_options,
-            )
-        # For caller-owned channels we deliberately do not wrap with the
-        # resiliency interceptor: the caller controls the channel lifetime and
-        # we never recreate it, so failure tracking against it would have no
-        # observable effect. Callers wanting resiliency on a custom channel
-        # can prepend the interceptor themselves via grpc.intercept_channel.
-        self._channel = channel
-        self._stub = cast(_SyncTaskHubSidecarServiceStub, stubs.TaskHubSidecarServiceStub(channel))
+            self._install_channel()
+        else:
+            # For caller-owned channels we deliberately do not wrap with the
+            # resiliency interceptor: the caller controls the channel lifetime and
+            # we never recreate it, so failure tracking against it would have no
+            # observable effect. Callers wanting resiliency on a custom channel
+            # can prepend the interceptor themselves via grpc.intercept_channel.
+            self._channel = channel
+            self._stub = cast(_SyncTaskHubSidecarServiceStub, stubs.TaskHubSidecarServiceStub(channel))
         self.default_version = default_version
         self._payload_store = payload_store
         self._emit_trace_spans = emit_trace_spans
@@ -537,21 +521,30 @@ class TaskHubGrpcClient:
         """Return whether this client emits Durable Task lifecycle spans."""
         return self._emit_trace_spans
 
-    def _compose_interceptors(
-            self,
-            user_interceptors: list[shared.ClientInterceptor] | None,
-    ) -> list[shared.ClientInterceptor]:
-        """Prepend the resiliency interceptor so user interceptors run after it.
+    def _install_channel(self) -> None:
+        failure_tracker = FailureTracker(
+            threshold=self._resiliency_options.channel_recreate_failure_threshold,
+        )
+        interceptor = ClientResiliencyInterceptor(
+            failure_tracker,
+            self._schedule_recreate,
+        )
+        channel = shared.get_grpc_channel(
+            host_address=self._host_address,
+            secure_channel=self._secure_channel,
+            interceptors=[interceptor, *self._channel_interceptors],
+            channel_options=self._channel_options,
+        )
+        stub = cast(_SyncTaskHubSidecarServiceStub, stubs.TaskHubSidecarServiceStub(channel))
+        # Publish the new resiliency interceptor before the new stub so any
+        # call routed through the replacement stub already matches
+        # ``self._resiliency_interceptor``.
+        self._resiliency_interceptor = interceptor
+        self._client_failure_tracker = failure_tracker
+        self._channel = channel
+        self._stub = stub
 
-        The resiliency interceptor wraps the underlying continuation, so it
-        observes every unary call regardless of any user-supplied interceptors.
-        """
-        composed: list[shared.ClientInterceptor] = [self._resiliency_interceptor]
-        if user_interceptors:
-            composed.extend(user_interceptors)
-        return composed
-
-    def _schedule_recreate(self) -> None:
+    def _schedule_recreate(self, source: ClientResiliencyInterceptor) -> None:
         """Spawn a daemon thread that recreates the channel fire-and-forget.
 
         Called from the resiliency interceptor on the caller's thread when a
@@ -568,15 +561,18 @@ class TaskHubGrpcClient:
         observes the running state rather than racing the start.
         """
         try:
-            if self._closing:
+            if self._closing or source is not self._resiliency_interceptor:
                 return
             with self._recreate_thread_lock:
+                if self._closing or source is not self._resiliency_interceptor:
+                    return
                 existing = self._recreate_thread
                 if existing is not None and existing.is_alive():
                     return
                 self._recreate_done_event.clear()
                 thread = threading.Thread(
                     target=self._run_recreate,
+                    args=(source,),
                     name="durabletask-client-recreate",
                     daemon=True,
                 )
@@ -585,33 +581,29 @@ class TaskHubGrpcClient:
         except Exception:
             self._logger.exception("Failed to schedule channel recreate")
 
-    def _run_recreate(self) -> None:
+    def _run_recreate(self, source: ClientResiliencyInterceptor) -> None:
         try:
-            self._maybe_recreate_channel()
+            self._maybe_recreate_channel(source)
         except Exception:
             self._logger.exception("Channel recreate failed")
         finally:
             self._recreate_done_event.set()
 
-    def _maybe_recreate_channel(self) -> None:
+    def _maybe_recreate_channel(self, source: ClientResiliencyInterceptor | None = None) -> None:
         if not self._owns_channel or self._closing:
             return
         with self._recreate_lock:
             if self._closing:
                 return
+            if source is not None and source is not self._resiliency_interceptor:
+                return
             now = time.monotonic()
-            if now - self._last_recreate_time < self._resiliency_options.min_recreate_interval_seconds:
+            if (self._last_recreate_time is not None
+                    and now - self._last_recreate_time < self._resiliency_options.min_recreate_interval_seconds):
                 return
             old_channel = self._channel
-            self._channel = shared.get_grpc_channel(
-                host_address=self._host_address,
-                secure_channel=self._secure_channel,
-                interceptors=self._channel_interceptors,
-                channel_options=self._channel_options,
-            )
-            self._stub = cast(_SyncTaskHubSidecarServiceStub, stubs.TaskHubSidecarServiceStub(self._channel))
-            self._last_recreate_time = now
-            self._client_failure_tracker.record_success()
+            self._install_channel()
+            self._last_recreate_time = time.monotonic()
             close_timer = threading.Timer(
                 _RETIRED_CHANNEL_CLOSE_DELAY_SECONDS,
                 self._close_retired_channel,

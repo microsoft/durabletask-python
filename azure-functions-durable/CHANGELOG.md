@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+FIXED
+
+- With the corresponding core SDK, synchronous Functions clients isolate channel
+recovery failure tracking and triggers per SDK-owned channel and measure the
+replacement cooldown from after replacement installation completes, starting at
+the first channel replacement.
+
 ## v2.0.0rc6
 
 ADDED
