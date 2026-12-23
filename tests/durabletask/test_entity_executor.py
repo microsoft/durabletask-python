@@ -341,6 +341,46 @@ class TestEntityOperationRestrictions:
 
         assert _execute(_make_executor(Child), "Child", "_add", '{"value": 4}') == "5"
 
+    def test_decorated_method_runs_inner_decorator_that_stores_method(self):
+        calls = []
+
+        class Logged:
+            def __init__(self, fn):
+                self._method = fn
+
+            def __call__(self, *args):
+                calls.append("logged")
+                return self._method(*args)
+
+            def __get__(self, instance, owner=None):
+                return self if instance is None else lambda *args: self(instance, *args)
+
+        class Holder(entities.DurableEntity):
+            @entities.entity_operation
+            @Logged
+            def _run(self):
+                return "ok"
+
+        assert _execute(_make_executor(Holder), "Holder", "_run") == '"ok"'
+        assert calls == ["logged"]
+
+    def test_decorated_singledispatchmethod_supports_register(self):
+        class Holder(entities.DurableEntity):
+            @entities.entity_operation
+            @functools.singledispatchmethod
+            def _handle(self, value):
+                return "default"
+
+            @_handle.register(int)
+            def _(self, value):
+                return "int"
+
+        executor = _make_executor(Holder)
+        assert _execute(executor, "Holder", "_handle", "1") == '"int"'
+        assert _execute(executor, "Holder", "_handle", '"text"') == '"default"'
+        with pytest.raises(AttributeError, match="does not have operation '_'"):
+            _execute(executor, "Holder", "_", "1")
+
     @pytest.mark.parametrize("operation", ["add", "delete"])
     def test_instance_can_wrap_an_existing_operation(self, operation):
         calls = []

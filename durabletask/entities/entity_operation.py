@@ -31,7 +31,15 @@ class EntityOperationMethod:
 
     def __init__(self, method: Any) -> None:
         self._method = method
-        functools.update_wrapper(cast(Any, self), method)
+        # Merging the method's __dict__ could overwrite _method.
+        functools.update_wrapper(cast(Any, self), method, updated=())
+
+    def __getattr__(self, name: str) -> Any:
+        # Supports helpers used in the class body, such as
+        # singledispatchmethod.register.
+        if name.startswith("_"):
+            raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+        return getattr(self._method, name)
 
     @property
     def __isabstractmethod__(self) -> bool:
