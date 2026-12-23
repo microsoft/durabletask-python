@@ -7,6 +7,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+ADDED
+
+- Added the `durabletask.entities.entity_operation` decorator to expose an
+underscore-prefixed method or an override of a `DurableEntity` method as an
+entity operation.
+
+CHANGED
+
+- Class-based entities no longer run methods whose names start with an
+underscore, methods defined by `DurableEntity` such as `get_state` and
+`set_state`, or attributes that are not methods of the class, as entity
+operations. `delete` remains available. Orchestrators that call such a name now
+get `TaskFailedError`; signal senders are not notified of the failure. If
+callers or queued messages use these names, follow the upgrade steps in
+[entity operations](docs/features.md#entity-operations) before upgrading
+workers.
+
 FIXED
 
 - Synchronous `TaskHubGrpcClient` channel recovery now isolates failure tracking and

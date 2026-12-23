@@ -2,10 +2,12 @@
 # Licensed under the MIT License.
 
 """Unit tests for the _EntityExecutor class in durabletask.worker."""
+import functools
 import inspect
 import json
 import logging
 import threading
+from dataclasses import dataclass
 
 import pytest
 from google.protobuf import wrappers_pb2
@@ -125,6 +127,295 @@ class TestClassBasedEntityMethodDispatch:
         assert result == "5"
 
 
+class _Restricted(entities.DurableEntity):
+    constructed = 0
+
+    def __init__(self):
+        type(self).constructed += 1
+
+    def _helper(self):
+        return "helper"
+
+    @property
+    def _secret(self):
+        raise RuntimeError("getter ran")
+
+    def set_state(self, state):
+        super().set_state(state)
+
+    @entities.entity_operation
+    def _exposed(self):
+        return "exposed"
+
+    @entities.entity_operation
+    def get_state(self, intended_type=None, default=None):
+        return "overridden"
+
+    @entities.entity_operation
+    @staticmethod
+    def _static():
+        return "static"
+
+    @entities.entity_operation
+    @classmethod
+    def _class(cls):
+        return cls.__name__
+
+
+class TestEntityOperationRestrictions:
+    """Only methods intended as operations may be dispatched."""
+
+    @pytest.mark.parametrize("operation", [
+        "_helper", "_secret", "_missing", "_initialize_entity_context",
+        "__init__", "__class__", "__setattr__", "__str__",
+        "set_state", "signal_entity", "schedule_new_orchestration",
+    ])
+    def test_non_operations_are_rejected_before_construction(self, operation):
+        executor = _make_executor(_Restricted)
+        before = _Restricted.constructed
+        with pytest.raises(AttributeError, match=f"does not have operation '{operation}'"):
+            _execute(executor, "_Restricted", operation, '"input"')
+        assert _Restricted.constructed == before
+
+    @pytest.mark.parametrize("operation, expected", [
+        ("_exposed", '"exposed"'),
+        ("get_state", '"overridden"'),
+        ("_static", '"static"'),
+        ("_class", '"_Restricted"'),
+    ])
+    def test_decorated_methods_are_operations(self, operation, expected):
+        assert _execute(_make_executor(_Restricted), "_Restricted", operation) == expected
+
+    def test_undecorated_override_is_not_an_operation(self):
+        class Child(_Restricted):
+            def _exposed(self):
+                return "child"
+
+        with pytest.raises(AttributeError, match="does not have operation '_exposed'"):
+            _execute(_make_executor(Child), "Child", "_exposed")
+
+    @pytest.mark.parametrize("override", [False, True])
+    def test_delete_is_an_operation_without_decorator(self, override):
+        class Plain(entities.DurableEntity):
+            pass
+
+        class Overriding(entities.DurableEntity):
+            def delete(self, input=None):
+                super().delete()
+
+        entity = Overriding if override else Plain
+        state = StateShim(5, JsonDataConverter())
+        _make_executor(entity).execute(
+            "test-orch", entities.EntityInstanceId(entity.__name__, "key"), "delete", state, None)
+        assert state.get_state() is None
+
+    @pytest.mark.parametrize("operation", [
+        "callback", "Nested", "client", "value", "lazy", "data", "mro", "missing",
+    ])
+    def test_public_attributes_that_are_not_methods_are_rejected(self, operation):
+        class CallableClient:
+            def __call__(self):
+                raise RuntimeError("client called")
+
+        class Holder(entities.DurableEntity):
+            constructed = False
+            client = CallableClient()
+            data = 5
+
+            class Nested:
+                pass
+
+            def __init__(self):
+                type(self).constructed = True
+                self.callback = lambda: "called"
+
+            @property
+            def value(self):
+                raise RuntimeError("getter ran")
+
+            @functools.cached_property
+            def lazy(self):
+                raise RuntimeError("getter ran")
+
+        with pytest.raises(AttributeError, match=f"does not have operation '{operation}'"):
+            _execute(_make_executor(Holder), "Holder", operation)
+        assert not Holder.constructed
+
+    @pytest.mark.parametrize("operation", [
+        "static", "klass", "partial", "dispatched", "cached", "wrapped", "inherited",
+    ])
+    def test_wrapped_and_inherited_methods_are_operations(self, operation):
+        class Wrapper:
+            def __init__(self, fn):
+                self.fn = fn
+
+            def __call__(self, *args):
+                return self.fn(*args)
+
+            def __get__(self, instance, owner=None):
+                return self if instance is None else functools.partial(self.fn, instance)
+
+        class Mixin:
+            def inherited(self):
+                return "ok"
+
+        class Methods(Mixin, entities.DurableEntity):
+            @staticmethod
+            def static():
+                return "ok"
+
+            @classmethod
+            def klass(cls):
+                return "ok"
+
+            def echo(self, value):
+                return value
+
+            partial = functools.partialmethod(echo, "ok")
+
+            @functools.singledispatchmethod
+            def dispatched(self, value):
+                return "ok"
+
+            @functools.lru_cache
+            def cached(self):
+                return "ok"
+
+            @Wrapper
+            def wrapped(self):
+                return "ok"
+
+        encoded_input = "1" if operation == "dispatched" else None
+        assert _execute(_make_executor(Methods), "Methods", operation, encoded_input) == '"ok"'
+
+    @pytest.mark.parametrize("operation", ["_descriptor", "descriptor"])
+    def test_rejection_does_not_run_descriptors(self, operation):
+        class Descriptor:
+            def __get__(self, instance, owner=None):
+                raise RuntimeError("getter ran")
+
+        class Holder(entities.DurableEntity):
+            _descriptor = Descriptor()
+            descriptor = Descriptor()
+
+        with pytest.raises(AttributeError, match=f"does not have operation '{operation}'"):
+            _execute(_make_executor(Holder), "Holder", operation, '"input"')
+
+    def test_exposing_an_inherited_method_does_not_affect_other_entities(self):
+        class Exposing(entities.DurableEntity):
+            get_state = entities.entity_operation(entities.DurableEntity.get_state)
+
+        class Other(entities.DurableEntity):
+            pass
+
+        executor = _make_executor(Exposing, Other)
+        state = StateShim(5, JsonDataConverter())
+        assert executor.execute(
+            "test-orch", entities.EntityInstanceId("Exposing", "key"), "get_state", state, None) == "5"
+        with pytest.raises(AttributeError, match="does not have operation 'get_state'"):
+            _execute(executor, "Other", "get_state")
+
+    def test_functools_wraps_does_not_copy_exposure(self):
+        class Child(_Restricted):
+            @functools.wraps(_Restricted._exposed)
+            def _exposed(self):
+                return "child"
+
+        with pytest.raises(AttributeError, match="does not have operation '_exposed'"):
+            _execute(_make_executor(Child), "Child", "_exposed")
+
+    def test_decorated_method_keeps_input_type_and_super_call(self):
+        @dataclass
+        class Amount:
+            value: int
+
+        class Parent(entities.DurableEntity):
+            @entities.entity_operation
+            def _add(self, amount: Amount):
+                return amount.value
+
+        class Child(Parent):
+            @entities.entity_operation
+            def _add(self, amount: Amount):
+                return super()._add(amount) + 1
+
+        assert _execute(_make_executor(Child), "Child", "_add", '{"value": 4}') == "5"
+
+    def test_decorated_method_runs_inner_decorator_that_stores_method(self):
+        calls = []
+
+        class Logged:
+            def __init__(self, fn):
+                self._method = fn
+
+            def __call__(self, *args):
+                calls.append("logged")
+                return self._method(*args)
+
+            def __get__(self, instance, owner=None):
+                return self if instance is None else lambda *args: self(instance, *args)
+
+        class Holder(entities.DurableEntity):
+            @entities.entity_operation
+            @Logged
+            def _run(self):
+                return "ok"
+
+        assert _execute(_make_executor(Holder), "Holder", "_run") == '"ok"'
+        assert calls == ["logged"]
+
+    def test_decorated_singledispatchmethod_supports_register(self):
+        class Holder(entities.DurableEntity):
+            @entities.entity_operation
+            @functools.singledispatchmethod
+            def _handle(self, value):
+                return "default"
+
+            @_handle.register(int)
+            def _(self, value):
+                return "int"
+
+        executor = _make_executor(Holder)
+        assert _execute(executor, "Holder", "_handle", "1") == '"int"'
+        assert _execute(executor, "Holder", "_handle", '"text"') == '"default"'
+        with pytest.raises(AttributeError, match="does not have operation '_'"):
+            _execute(executor, "Holder", "_", "1")
+
+    @pytest.mark.parametrize("operation", ["add", "delete"])
+    def test_instance_can_wrap_an_existing_operation(self, operation):
+        calls = []
+
+        def logged(method):
+            @functools.wraps(method)
+            def wrapper(*args):
+                calls.append(method.__name__)
+                return method(*args)
+            return wrapper
+
+        class Counter(entities.DurableEntity):
+            def __init__(self):
+                self.add = logged(self.add)
+                self.delete = logged(self.delete)
+
+            def add(self, amount: int):
+                self.set_state(self.get_state(int, 0) + amount)
+
+        state = StateShim(5, JsonDataConverter())
+        encoded_input = "2" if operation == "add" else None
+        _make_executor(Counter).execute(
+            "test-orch", entities.EntityInstanceId("Counter", "key"), operation, state, encoded_input)
+        assert calls == [operation]
+        assert state.get_state() == (7 if operation == "add" else None)
+
+    @pytest.mark.parametrize("value", [
+        property(lambda self: None), type("Nested", (), {}), functools.cached_property(lambda self: None),
+        type("CallableObject", (), {"__call__": lambda self: None})(),
+    ], ids=["property", "class", "cached_property", "callable_object"])
+    def test_decorator_rejects_non_methods(self, value):
+        with pytest.raises(TypeError, match="can only be applied to methods"):
+            entities.entity_operation(value)
+
+
 class TestFunctionBasedEntityDispatch:
     """Tests for function-based entity dispatch in _EntityExecutor."""
 
@@ -145,6 +436,13 @@ class TestFunctionBasedEntityDispatch:
 
         result = executor.execute("test-orch", entity_id, "get", state, None)
         assert result == "42"
+
+    @pytest.mark.parametrize("operation", ["_private", "get_state"])
+    def test_function_entity_operation_names_are_unrestricted(self, operation):
+        def echo(ctx: entities.EntityContext, input):
+            return ctx.operation
+
+        assert _execute(_make_executor(echo), "echo", operation) == json.dumps(operation)
 
 
 class TestStateShimCoercion:
@@ -167,8 +465,6 @@ class TestStateShimCoercion:
         assert state.get_state(int) == 5
 
     def test_get_state_coerces_dataclass(self):
-        from dataclasses import dataclass
-
         @dataclass
         class Counter:
             value: int
