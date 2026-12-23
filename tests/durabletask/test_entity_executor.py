@@ -2,6 +2,7 @@
 # Licensed under the MIT License.
 
 """Unit tests for the _EntityExecutor class in durabletask.worker."""
+import functools
 import inspect
 import json
 import logging
@@ -206,6 +207,85 @@ class TestEntityOperationRestrictions:
         _make_executor(entity).execute(
             "test-orch", entities.EntityInstanceId(entity.__name__, "key"), "delete", state, None)
         assert state.get_state() is None
+
+    @pytest.mark.parametrize("operation", [
+        "callback", "Nested", "client", "value", "lazy", "data", "mro", "missing",
+    ])
+    def test_public_attributes_that_are_not_methods_are_rejected(self, operation):
+        class CallableClient:
+            def __call__(self):
+                raise RuntimeError("client called")
+
+        class Holder(entities.DurableEntity):
+            constructed = False
+            client = CallableClient()
+            data = 5
+
+            class Nested:
+                pass
+
+            def __init__(self):
+                type(self).constructed = True
+                self.callback = lambda: "called"
+
+            @property
+            def value(self):
+                raise RuntimeError("getter ran")
+
+            @functools.cached_property
+            def lazy(self):
+                raise RuntimeError("getter ran")
+
+        with pytest.raises(AttributeError, match=f"does not have operation '{operation}'"):
+            _execute(_make_executor(Holder), "Holder", operation)
+        assert not Holder.constructed
+
+    @pytest.mark.parametrize("operation", [
+        "static", "klass", "partial", "dispatched", "cached", "wrapped", "inherited",
+    ])
+    def test_wrapped_and_inherited_methods_are_operations(self, operation):
+        class Wrapper:
+            def __init__(self, fn):
+                self.fn = fn
+
+            def __call__(self, *args):
+                return self.fn(*args)
+
+            def __get__(self, instance, owner=None):
+                return self if instance is None else functools.partial(self.fn, instance)
+
+        class Mixin:
+            def inherited(self):
+                return "ok"
+
+        class Methods(Mixin, entities.DurableEntity):
+            @staticmethod
+            def static():
+                return "ok"
+
+            @classmethod
+            def klass(cls):
+                return "ok"
+
+            def echo(self, value):
+                return value
+
+            partial = functools.partialmethod(echo, "ok")
+
+            @functools.singledispatchmethod
+            def dispatched(self, value):
+                return "ok"
+
+            @functools.lru_cache
+            def cached(self):
+                return "ok"
+
+            @Wrapper
+            def wrapped(self):
+                return "ok"
+
+        encoded_input = "1" if operation == "dispatched" else None
+        assert _execute(_make_executor(Methods), "Methods", operation, encoded_input) == '"ok"'
 
     def test_decorator_rejects_properties(self):
         with pytest.raises(TypeError, match="can only be applied to methods"):

@@ -16,11 +16,12 @@ entity operation.
 CHANGED
 
 - Class-based entities no longer run methods whose names start with an
-underscore, or methods defined by `DurableEntity` such as `get_state` and
-`set_state`, as entity operations. Such calls now fail with `AttributeError`;
-`delete` remains available. If callers rely on these operations, add a public
-method and update the callers, or override the method and decorate it with
-`@entity_operation`, before upgrading workers.
+underscore, methods defined by `DurableEntity` such as `get_state` and
+`set_state`, or attributes that are not methods of the class, such as callables
+assigned to `self`, as entity operations. Such calls now fail with
+`AttributeError`; `delete` remains available. If callers rely on these
+operations, add a public method and update the callers, or override the method
+and decorate it with `@entity_operation`, before upgrading workers.
 See [entity operations](docs/features.md#entity-operations).
 
 FIXED

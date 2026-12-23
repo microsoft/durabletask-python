@@ -166,8 +166,8 @@ def execute_entity(
     Raises
     ------
     AttributeError
-        If a class-based entity does not define ``operation``, or defines it as
-        a method that is not exposed as an operation.
+        If a class-based entity does not define ``operation`` as a method, or
+        the method is not exposed as an operation.
     TypeError
         If the entity or operation is not callable.
     Exception

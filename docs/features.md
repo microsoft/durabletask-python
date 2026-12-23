@@ -209,9 +209,11 @@ operations, and calling them fails with an `AttributeError`:
 - Methods whose names start with an underscore. Use these for internal helpers.
 - Methods defined by `DurableEntity`, such as `get_state`, `set_state`, and `signal_entity`, even
   when overridden. The exception is [`delete`](#deleting-entities), which is always an operation.
+- Attributes that are not methods of the class, such as properties, nested classes, and callables
+  assigned to `self` or returned by `__getattr__`.
 
-To expose one of these methods deliberately, define it on your entity with the `entity_operation`
-decorator. An override in a further subclass must be decorated again.
+To expose an underscore-prefixed or `DurableEntity` method deliberately, define it on your entity
+with the `entity_operation` decorator. An override in a further subclass must be decorated again.
 
 ```python
 class Counter(entities.DurableEntity):
