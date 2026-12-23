@@ -292,3 +292,25 @@ def test_execute_entity_allows_decorated_method():
             return "reset"
 
     assert execute_entity(Counter, "_reset").get_result() == "reset"
+
+
+def test_execute_entity_allows_instance_wrapper_of_existing_operation():
+    calls = []
+
+    class Counter(DurableEntity):
+        def __init__(self) -> None:
+            delete = self.delete
+
+            def logged_delete() -> None:
+                calls.append("delete")
+                delete()
+
+            self.delete = logged_delete
+            self.callback = lambda: "called"
+
+    assert execute_entity(Counter, "delete", state=5).get_state() is None
+    assert calls == ["delete"]
+    with pytest.raises(
+            AttributeError,
+            match="does not have operation 'callback'"):
+        execute_entity(Counter, "callback")

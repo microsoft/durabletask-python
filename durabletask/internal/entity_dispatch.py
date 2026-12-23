@@ -3,37 +3,24 @@
 
 """Rules for which class-based entity methods may be invoked as operations."""
 
-import functools
 from typing import Any
 
 from durabletask.entities.durable_entity import DurableEntity
 from durabletask.entities.entity_instance_id import EntityInstanceId
-from durabletask.entities.entity_operation import ENTITY_OPERATION_ATTRIBUTE
+from durabletask.entities.entity_operation import EntityOperationMethod, is_method_definition
 
 _RESERVED_NAMES = frozenset(
     name for cls in DurableEntity.__mro__ for name in vars(cls)
 ) - {"delete"}
 
 
-def _is_method(entity: type[DurableEntity], name: str) -> bool:
+def _get_class_attribute(entity: type[DurableEntity], name: str) -> Any:
     # Read the class dictionaries directly: normal attribute access would run
     # descriptors and would also find attributes of the metaclass, such as mro.
     for cls in entity.__mro__:
         if name in vars(cls):
-            attribute = vars(cls)[name]
-            break
-    else:
-        return False
-    if isinstance(attribute, (staticmethod, classmethod, functools.partialmethod,
-                              functools.singledispatchmethod)):
-        return True
-    # Functions and the wrappers that decorators produce bind through __get__.
-    # Nested classes and callable objects stored on the class do not.
-    return (
-        callable(attribute)
-        and not isinstance(attribute, type)
-        and hasattr(type(attribute), "__get__")
-    )
+            return vars(cls)[name]
+    return None
 
 
 def ensure_operation_allowed(
@@ -46,19 +33,23 @@ def ensure_operation_allowed(
     Function-based entities handle every operation name themselves, so they are
     not restricted. The lookup is on the class so that rejecting a name never
     constructs the entity or runs a property getter.
+
+    This decides which names callers may use, not which object runs: an entity
+    may still wrap or replace one of its operations on the instance.
     """
     if not (isinstance(entity, type) and issubclass(entity, DurableEntity)):
         return
+    attribute = _get_class_attribute(entity, operation)
     restricted = operation.startswith("_") or operation in _RESERVED_NAMES
-    if not restricted and _is_method(entity, operation):
-        return
-    if getattr(getattr(entity, operation, None), ENTITY_OPERATION_ATTRIBUTE, False) is True:
-        return
     if restricted:
+        if isinstance(attribute, EntityOperationMethod):
+            return
         reason = (
             "Names that start with an underscore or are defined by DurableEntity are only "
             "available as operations when the method is decorated with @entity_operation."
         )
     else:
+        if is_method_definition(attribute):
+            return
         reason = "Only methods defined on the entity class are available as operations."
     raise AttributeError(f"Entity '{entity_id}' does not have operation '{operation}'. {reason}")

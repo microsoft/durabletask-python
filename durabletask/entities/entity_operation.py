@@ -1,11 +1,52 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
-from typing import Any, TypeVar
+import functools
+from typing import Any, TypeVar, cast
 
 TOperation = TypeVar("TOperation")
 
-ENTITY_OPERATION_ATTRIBUTE = "__durable_entity_operation__"
+
+def is_method_definition(attribute: Any) -> bool:
+    """Return whether a raw class attribute is a method, without binding it."""
+    if isinstance(attribute, (staticmethod, classmethod, functools.partialmethod,
+                              functools.singledispatchmethod)):
+        return True
+    # Functions and the wrappers that decorators produce bind through __get__.
+    # Nested classes and callable objects stored on the class do not.
+    return (
+        callable(attribute)
+        and not isinstance(attribute, type)
+        and hasattr(type(attribute), "__get__")
+    )
+
+
+class EntityOperationMethod:
+    """A method declaration that is explicitly exposed as an entity operation.
+
+    The opt-in is this object's type rather than an attribute of the function.
+    The function can be shared with other classes, and ``functools.wraps``
+    copies function attributes to unrelated wrappers.
+    """
+
+    def __init__(self, method: Any) -> None:
+        self._method = method
+        functools.update_wrapper(cast(Any, self), method)
+
+    @property
+    def __isabstractmethod__(self) -> bool:
+        return getattr(self._method, "__isabstractmethod__", False)
+
+    def __set_name__(self, owner: type, name: str) -> None:
+        set_name = getattr(self._method, "__set_name__", None)
+        if set_name is not None:
+            set_name(owner, name)
+
+    def __get__(self, instance: Any, owner: type | None = None) -> Any:
+        return self._method.__get__(instance, owner)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self._method(*args, **kwargs)
 
 
 def entity_operation(fn: TOperation) -> TOperation:
@@ -18,7 +59,9 @@ def entity_operation(fn: TOperation) -> TOperation:
     operation.
 
     The decorator applies to the decorated definition only. An override in a
-    further subclass must be decorated again to remain an operation.
+    further subclass must be decorated again to remain an operation. When
+    combined with other decorators, including ``staticmethod`` and
+    ``classmethod``, this must be the outermost one.
 
     Parameters
     ----------
@@ -28,17 +71,13 @@ def entity_operation(fn: TOperation) -> TOperation:
     Returns
     -------
     TOperation
-        The same method, marked as an entity operation.
+        The method, marked as an entity operation.
 
     Raises
     ------
     TypeError
         If the decorated object is not a method.
     """
-    # staticmethod and classmethod objects are unwrapped by attribute access, so
-    # the marker has to be on the underlying function.
-    target: Any = getattr(fn, "__func__", fn)
-    if not callable(target):
+    if not is_method_definition(fn):
         raise TypeError("entity_operation can only be applied to methods")
-    setattr(target, ENTITY_OPERATION_ATTRIBUTE, True)
-    return fn
+    return cast(TOperation, EntityOperationMethod(fn))

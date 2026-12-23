@@ -7,6 +7,7 @@ import inspect
 import json
 import logging
 import threading
+from dataclasses import dataclass
 
 import pytest
 from google.protobuf import wrappers_pb2
@@ -287,9 +288,92 @@ class TestEntityOperationRestrictions:
         encoded_input = "1" if operation == "dispatched" else None
         assert _execute(_make_executor(Methods), "Methods", operation, encoded_input) == '"ok"'
 
-    def test_decorator_rejects_properties(self):
+    @pytest.mark.parametrize("operation", ["_descriptor", "descriptor"])
+    def test_rejection_does_not_run_descriptors(self, operation):
+        class Descriptor:
+            def __get__(self, instance, owner=None):
+                raise RuntimeError("getter ran")
+
+        class Holder(entities.DurableEntity):
+            _descriptor = Descriptor()
+            descriptor = Descriptor()
+
+        with pytest.raises(AttributeError, match=f"does not have operation '{operation}'"):
+            _execute(_make_executor(Holder), "Holder", operation, '"input"')
+
+    def test_exposing_an_inherited_method_does_not_affect_other_entities(self):
+        class Exposing(entities.DurableEntity):
+            get_state = entities.entity_operation(entities.DurableEntity.get_state)
+
+        class Other(entities.DurableEntity):
+            pass
+
+        executor = _make_executor(Exposing, Other)
+        state = StateShim(5, JsonDataConverter())
+        assert executor.execute(
+            "test-orch", entities.EntityInstanceId("Exposing", "key"), "get_state", state, None) == "5"
+        with pytest.raises(AttributeError, match="does not have operation 'get_state'"):
+            _execute(executor, "Other", "get_state")
+
+    def test_functools_wraps_does_not_copy_exposure(self):
+        class Child(_Restricted):
+            @functools.wraps(_Restricted._exposed)
+            def _exposed(self):
+                return "child"
+
+        with pytest.raises(AttributeError, match="does not have operation '_exposed'"):
+            _execute(_make_executor(Child), "Child", "_exposed")
+
+    def test_decorated_method_keeps_input_type_and_super_call(self):
+        @dataclass
+        class Amount:
+            value: int
+
+        class Parent(entities.DurableEntity):
+            @entities.entity_operation
+            def _add(self, amount: Amount):
+                return amount.value
+
+        class Child(Parent):
+            @entities.entity_operation
+            def _add(self, amount: Amount):
+                return super()._add(amount) + 1
+
+        assert _execute(_make_executor(Child), "Child", "_add", '{"value": 4}') == "5"
+
+    @pytest.mark.parametrize("operation", ["add", "delete"])
+    def test_instance_can_wrap_an_existing_operation(self, operation):
+        calls = []
+
+        def logged(method):
+            @functools.wraps(method)
+            def wrapper(*args):
+                calls.append(method.__name__)
+                return method(*args)
+            return wrapper
+
+        class Counter(entities.DurableEntity):
+            def __init__(self):
+                self.add = logged(self.add)
+                self.delete = logged(self.delete)
+
+            def add(self, amount: int):
+                self.set_state(self.get_state(int, 0) + amount)
+
+        state = StateShim(5, JsonDataConverter())
+        encoded_input = "2" if operation == "add" else None
+        _make_executor(Counter).execute(
+            "test-orch", entities.EntityInstanceId("Counter", "key"), operation, state, encoded_input)
+        assert calls == [operation]
+        assert state.get_state() == (7 if operation == "add" else None)
+
+    @pytest.mark.parametrize("value", [
+        property(lambda self: None), type("Nested", (), {}), functools.cached_property(lambda self: None),
+        type("CallableObject", (), {"__call__": lambda self: None})(),
+    ], ids=["property", "class", "cached_property", "callable_object"])
+    def test_decorator_rejects_non_methods(self, value):
         with pytest.raises(TypeError, match="can only be applied to methods"):
-            entities.entity_operation(property(lambda self: None))
+            entities.entity_operation(value)
 
 
 class TestFunctionBasedEntityDispatch:
@@ -341,8 +425,6 @@ class TestStateShimCoercion:
         assert state.get_state(int) == 5
 
     def test_get_state_coerces_dataclass(self):
-        from dataclasses import dataclass
-
         @dataclass
         class Counter:
             value: int

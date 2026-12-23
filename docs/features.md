@@ -204,16 +204,18 @@ Use the derived get_state and set_state methods to access the persisted entity d
 ##### Entity operations
 
 Each public method that a class-based entity adds is callable as an operation. The following are not
-operations, and calling them fails with an `AttributeError`:
+operations:
 
 - Methods whose names start with an underscore. Use these for internal helpers.
 - Methods defined by `DurableEntity`, such as `get_state`, `set_state`, and `signal_entity`, even
   when overridden. The exception is [`delete`](#deleting-entities), which is always an operation.
-- Attributes that are not methods of the class, such as properties, nested classes, and callables
-  assigned to `self` or returned by `__getattr__`.
+- Attributes that are not methods of the class, such as properties, nested classes, and names that
+  exist only because a callable was assigned to `self` or returned by `__getattr__`. Assigning a
+  callable to `self` can still wrap or replace an operation that the class defines.
 
 To expose an underscore-prefixed or `DurableEntity` method deliberately, define it on your entity
-with the `entity_operation` decorator. An override in a further subclass must be decorated again.
+with the `entity_operation` decorator. It must be the outermost decorator, and an override in a
+further subclass must be decorated again.
 
 ```python
 class Counter(entities.DurableEntity):
@@ -230,6 +232,26 @@ class Counter(entities.DurableEntity):
 
 These rules do not apply to function-based entities, which receive every operation name in
 `ctx.operation`.
+
+When an operation is not available, the worker records an `AttributeError` as the operation's
+failure. What the caller sees depends on how it invoked the entity:
+
+- `yield ctx.call_entity(...)` raises `task.TaskFailedError`.
+- `signal_entity` is fire-and-forget, so the sender is not told about the failure.
+- The Azure Functions `execute_entity()` testing helper raises the `AttributeError` directly.
+
+> [!WARNING]
+> Earlier versions ran any callable attribute of a class-based entity as an operation. If callers or
+> already queued messages use a name that is no longer available, choose one of these before
+> upgrading:
+>
+> - Keep the name. For an underscore-prefixed or `DurableEntity` method, define it on the entity with
+>   `@entity_operation` in the same deployment that upgrades the SDK, because earlier versions do not
+>   have the decorator. For any other name, define a public method with that name. Callers do not
+>   change, and queued messages work on both old and new workers.
+> - Rename the operation. While still on the earlier version, deploy a public method to every worker,
+>   then move callers to it. Upgrade workers only after calls and signals that use the old name have
+>   been processed, including any that running orchestrations have yet to send.
 
 ##### Invoking entities
 

@@ -11,12 +11,15 @@ CHANGED
 
 - Class-based entities no longer run methods whose names start with an
 underscore, methods defined by `DurableEntity` such as `get_state` and
-`set_state`, or attributes that are not methods of the class, such as callables
-assigned to `self`, as entity operations. Such calls now fail with
-`AttributeError`; `delete` remains available. This requires the corresponding
-core SDK, whose `@entity_operation` decorator explicitly exposes a method. The
-`execute_entity()` testing helper applies the same rules.
-See [entity operations](../docs/features.md#entity-operations).
+`set_state`, or attributes that are not methods of the class, as entity
+operations. `delete` remains available. Orchestrators that call such a name now
+get `TaskFailedError`; signal senders are not notified of the failure. This
+requires the corresponding core SDK, whose `@entity_operation` decorator
+explicitly exposes a method. The `execute_entity()` testing helper applies the
+same rules and raises `AttributeError`. If callers or queued messages use these
+names, follow the upgrade steps in
+[entity operations](../docs/features.md#entity-operations) before upgrading
+workers.
 
 FIXED
 
