@@ -3,7 +3,7 @@
 
 """Unit tests for scheduled tasks models, validation, and serialization."""
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
@@ -98,6 +98,50 @@ class TestUpdateOptions:
 
 
 class TestScheduleConfiguration:
+    @pytest.mark.parametrize("start,end,valid", [
+        (datetime(2026, 1, 1, 10), datetime(2026, 1, 1, 12, tzinfo=timezone(timedelta(hours=1))), True),
+        (datetime(2026, 1, 1, 10, tzinfo=timezone(timedelta(hours=2))), datetime(2026, 1, 1, 9), True),
+        (datetime(2026, 1, 1, 10), datetime(2026, 1, 1, 11, tzinfo=timezone(timedelta(hours=2))), False),
+        (datetime(2026, 1, 1, 10, tzinfo=timezone(timedelta(hours=-2))), datetime(2026, 1, 1, 11), False),
+    ])
+    @pytest.mark.parametrize("operation", ["create", "update"])
+    def test_mixed_timezone_bounds(self, start, end, valid, operation):
+        options = ScheduleCreationOptions(schedule_id="s1", orchestration_name="orch",
+                                          interval=timedelta(seconds=5))
+
+        def apply_bounds():
+            if operation == "create":
+                options.start_at, options.end_at = start, end
+                return ScheduleConfiguration.from_create_options(options)
+            config = ScheduleConfiguration.from_create_options(options)
+            config.update(ScheduleUpdateOptions(start_at=start, end_at=end))
+            return config
+
+        if not valid:
+            with pytest.raises(ValueError, match="start_at cannot be later than end_at"):
+                apply_bounds()
+            return
+
+        config = apply_bounds()
+        assert config.start_at is start
+        assert config.end_at is end
+        payload = config.to_json()
+        assert payload["StartAt"] == start.isoformat()
+        assert payload["EndAt"] == end.isoformat()
+
+    def test_partial_update_compares_with_existing_mixed_timezone_bound(self):
+        end = datetime(2026, 1, 1, 10)
+        config = ScheduleConfiguration.from_create_options(
+            ScheduleCreationOptions(schedule_id="s1", orchestration_name="orch",
+                                    interval=timedelta(seconds=5), end_at=end))
+        start = datetime(2026, 1, 1, 12, tzinfo=timezone(timedelta(hours=2)))
+
+        assert config.update(ScheduleUpdateOptions(start_at=start)) == {"start_at"}
+        assert config.start_at is start
+        assert config.end_at is end
+        with pytest.raises(ValueError, match="start_at cannot be later than end_at"):
+            config.update(ScheduleUpdateOptions(start_at=start + timedelta(seconds=1)))
+
     def test_from_create_options_rejects_start_after_end(self):
         options = ScheduleCreationOptions(
             schedule_id="s1", orchestration_name="orch", interval=timedelta(seconds=5),

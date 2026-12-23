@@ -347,7 +347,9 @@ class ScheduleConfiguration:
         return updated
 
     def _validate(self):
-        if self.start_at is not None and self.end_at is not None and self.start_at > self.end_at:
+        start_at = ensure_aware(self.start_at)
+        end_at = ensure_aware(self.end_at)
+        if start_at is not None and end_at is not None and start_at > end_at:
             raise ValueError("start_at cannot be later than end_at.")
 
     def to_json(self) -> dict[str, Any]:
