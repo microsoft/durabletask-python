@@ -7,6 +7,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+## v1.14.1
+
 ADDED
 
 - Added the `durabletask.entities.entity_operation` decorator to expose an

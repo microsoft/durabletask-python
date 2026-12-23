@@ -7,23 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## v2.0.0rc7
+
 CHANGED
 
+- Updated the minimum `durabletask` dependency to v1.14.1.
 - Class-based entities no longer run methods whose names start with an
 underscore, methods defined by `DurableEntity` such as `get_state` and
 `set_state`, or attributes that are not methods of the class, as entity
 operations. `delete` remains available. Orchestrators that call such a name now
-get `TaskFailedError`; signal senders are not notified of the failure. This
-requires the corresponding core SDK, whose `@entity_operation` decorator
-explicitly exposes a method. The `execute_entity()` testing helper applies the
-same rules and raises `AttributeError`. If callers or queued messages use these
-names, follow the upgrade steps in
+get `TaskFailedError`; signal senders are not notified of the failure. The
+core SDK's `@entity_operation` decorator explicitly exposes a method. The
+`execute_entity()` testing helper applies the same rules and raises
+`AttributeError`. If callers or queued messages use these names, follow the upgrade steps in
 [entity operations](../docs/features.md#entity-operations) before upgrading
 workers.
 
 FIXED
 
-- With the corresponding core SDK, synchronous Functions clients isolate channel
+- Synchronous Functions clients isolate channel
 recovery failure tracking and triggers per SDK-owned channel and measure the
 replacement cooldown from after replacement installation completes, starting at
 the first channel replacement.
