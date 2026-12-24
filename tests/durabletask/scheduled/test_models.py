@@ -3,7 +3,7 @@
 
 """Unit tests for scheduled tasks models, validation, and serialization."""
 
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone, tzinfo
 
 import pytest
 
@@ -98,6 +98,90 @@ class TestUpdateOptions:
 
 
 class TestScheduleConfiguration:
+    def test_naive_tzinfo_bounds_use_utc(self):
+        class NaiveTimezone(tzinfo):
+            def utcoffset(self, dt):
+                return None
+
+            def dst(self, dt):
+                return None
+
+        class LocalTimeGuard(datetime):
+            def astimezone(self, tz=None):
+                assert self.utcoffset() is not None, "naive datetime uses the local timezone"
+                return super().astimezone(tz)
+
+        start = LocalTimeGuard(2025, 1, 1, 12, tzinfo=NaiveTimezone())
+        options = ScheduleCreationOptions(schedule_id="s1", orchestration_name="orch",
+                                          interval=timedelta(seconds=5), start_at=start,
+                                          end_at=datetime(2025, 1, 1, 10))
+        with pytest.raises(ValueError, match="start_at cannot be later than end_at"):
+            ScheduleConfiguration.from_create_options(options)
+        options.end_at = datetime(2025, 1, 1, 12, tzinfo=UTC)
+        config = ScheduleConfiguration.from_create_options(options)
+        assert config.start_at is start
+        assert config.to_json()["StartAt"] == start.isoformat()
+
+    @pytest.mark.parametrize("boundary,offset", [
+        (datetime.min, timedelta(hours=1)),
+        (datetime.max, timedelta(hours=-1)),
+    ])
+    def test_bounds_outside_representable_utc_range(self, boundary, offset):
+        start = boundary.replace(tzinfo=timezone(offset))
+        options = ScheduleCreationOptions(schedule_id="s1", orchestration_name="orch",
+                                          interval=timedelta(seconds=5), start_at=start, end_at=start)
+        config = ScheduleConfiguration.from_create_options(options)
+        assert config.start_at is start and config.end_at is start
+        other = start + (timedelta(seconds=1) if boundary == datetime.min else -timedelta(seconds=1))
+        options.start_at, options.end_at = min(start, other), max(start, other)
+        ScheduleConfiguration.from_create_options(options)
+        options.start_at, options.end_at = options.end_at, options.start_at
+        with pytest.raises(ValueError, match="start_at cannot be later than end_at"):
+            ScheduleConfiguration.from_create_options(options)
+
+    @pytest.mark.parametrize("operation", ["create", "update"])
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_repeated_hour_compares_instants(self, operation, reverse):
+        class RepeatedHour(tzinfo):
+            def utcoffset(self, dt):
+                return timedelta(hours=-5 if dt.fold else -4)
+
+            def dst(self, dt):
+                return timedelta(0)
+
+        zone = RepeatedHour()
+        earlier = datetime(2025, 11, 2, 1, 45, tzinfo=zone, fold=0)
+        later = datetime(2025, 11, 2, 1, 15, tzinfo=zone, fold=1)
+        start, end = (later, earlier) if reverse else (earlier, later)
+        options = ScheduleCreationOptions(schedule_id="s1", orchestration_name="orch",
+                                          interval=timedelta(seconds=5))
+
+        def apply_bounds():
+            if operation == "create":
+                options.start_at, options.end_at = start, end
+                return ScheduleConfiguration.from_create_options(options)
+            config = ScheduleConfiguration.from_create_options(options)
+            config.update(ScheduleUpdateOptions(start_at=start, end_at=end))
+            return config
+
+        if reverse:
+            with pytest.raises(ValueError, match="start_at cannot be later than end_at"):
+                apply_bounds()
+        else:
+            config = apply_bounds()
+            assert config.start_at is start and config.end_at is end
+            assert config.start_at.fold == 0 and config.end_at.fold == 1
+            assert config.to_json()["StartAt"] == start.isoformat()
+            assert config.to_json()["EndAt"] == end.isoformat()
+
+    def test_equal_instants_with_different_offsets(self):
+        start = datetime(2025, 1, 1, 12, tzinfo=timezone(timedelta(hours=2)))
+        end = datetime(2025, 1, 1, 10, tzinfo=UTC)
+        config = ScheduleConfiguration.from_create_options(
+            ScheduleCreationOptions(schedule_id="s1", orchestration_name="orch",
+                                    interval=timedelta(seconds=5), start_at=start, end_at=end))
+        assert config.start_at is start and config.end_at is end
+
     @pytest.mark.parametrize("start,end,valid", [
         (datetime(2026, 1, 1, 10), datetime(2026, 1, 1, 12, tzinfo=timezone(timedelta(hours=1))), True),
         (datetime(2026, 1, 1, 10, tzinfo=timezone(timedelta(hours=2))), datetime(2026, 1, 1, 9), True),

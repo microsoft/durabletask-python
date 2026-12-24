@@ -3,7 +3,7 @@
 
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from durabletask.internal.helpers import ensure_aware
@@ -349,8 +349,24 @@ class ScheduleConfiguration:
     def _validate(self):
         start_at = ensure_aware(self.start_at)
         end_at = ensure_aware(self.end_at)
-        if start_at is not None and end_at is not None and start_at > end_at:
-            raise ValueError("start_at cannot be later than end_at.")
+        if start_at is not None and end_at is not None:
+            # A tzinfo can be present while its offset is None (a naive datetime).
+            if start_at.utcoffset() is None:
+                start_at = start_at.replace(tzinfo=UTC)
+            if end_at.utcoffset() is None:
+                end_at = end_at.replace(tzinfo=UTC)
+            try:
+                reversed_bounds = start_at.astimezone(UTC) > end_at.astimezone(UTC)
+            except OverflowError:
+                # UTC conversion may fall outside datetime's representable range.
+                start_offset = start_at.utcoffset()
+                end_offset = end_at.utcoffset()
+                if start_offset is None or end_offset is None:
+                    raise
+                reversed_bounds = (start_at.replace(tzinfo=None) - end_at.replace(tzinfo=None)
+                                   > start_offset - end_offset)
+            if reversed_bounds:
+                raise ValueError("start_at cannot be later than end_at.")
 
     def to_json(self) -> dict[str, Any]:
         # Serialized with .NET-compatible property names and value shapes so the
