@@ -28,6 +28,8 @@ workers.
 
 FIXED
 
+- Schedule creation and updates now compare start and end times chronologically,
+treating naive times as UTC, including across daylight saving transitions.
 - Synchronous `TaskHubGrpcClient` channel recovery now isolates failure tracking and
 recreation triggers per SDK-owned channel so late outcomes from retired channels cannot
 skew or re-trigger recovery on the active channel, and measures the replacement cooldown
