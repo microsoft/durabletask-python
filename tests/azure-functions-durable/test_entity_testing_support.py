@@ -14,7 +14,12 @@ from azure.durable_functions.testing import (
     OrchestrationStartAction,
     execute_entity,
 )
-from durabletask.entities import DurableEntity, EntityContext, EntityInstanceId
+from durabletask.entities import (
+    DurableEntity,
+    EntityContext,
+    EntityInstanceId,
+    entity_operation,
+)
 
 
 class CustomPayload:
@@ -266,3 +271,46 @@ def test_execute_entity_rejects_missing_class_operation():
             AttributeError,
             match="does not have operation 'missing'"):
         execute_entity(Counter, "missing")
+
+
+@pytest.mark.parametrize("operation", ["_helper", "get_state"])
+def test_execute_entity_rejects_non_operation_methods(operation):
+    class Counter(DurableEntity):
+        def _helper(self) -> None:
+            pass
+
+    with pytest.raises(
+            AttributeError,
+            match=f"does not have operation '{operation}'"):
+        execute_entity(Counter, operation)
+
+
+def test_execute_entity_allows_decorated_method():
+    class Counter(DurableEntity):
+        @entity_operation
+        def _reset(self) -> str:
+            return "reset"
+
+    assert execute_entity(Counter, "_reset").get_result() == "reset"
+
+
+def test_execute_entity_allows_instance_wrapper_of_existing_operation():
+    calls = []
+
+    class Counter(DurableEntity):
+        def __init__(self) -> None:
+            delete = self.delete
+
+            def logged_delete() -> None:
+                calls.append("delete")
+                delete()
+
+            self.delete = logged_delete
+            self.callback = lambda: "called"
+
+    assert execute_entity(Counter, "delete", state=5).get_state() is None
+    assert calls == ["delete"]
+    with pytest.raises(
+            AttributeError,
+            match="does not have operation 'callback'"):
+        execute_entity(Counter, "callback")
