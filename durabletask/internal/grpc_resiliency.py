@@ -68,6 +68,15 @@ class FailureTracker:
             self.consecutive_failures = 0
 
 
+def is_long_poll_deadline(method: str | bytes, status_code: grpc.StatusCode | None) -> bool:
+    """Identify caller-selected long-poll deadlines, which are neutral outcomes."""
+    if status_code != grpc.StatusCode.DEADLINE_EXCEEDED:
+        return False
+    if isinstance(method, bytes):  # grpc.aio supplies the encoded path.
+        method = method.decode()
+    return method in LONG_POLL_METHODS
+
+
 def is_client_transport_failure(method: str | bytes, status_code: grpc.StatusCode) -> bool:
     """Classify a unary RPC failure.
 
@@ -78,9 +87,7 @@ def is_client_transport_failure(method: str | bytes, status_code: grpc.StatusCod
     if status_code == grpc.StatusCode.UNAVAILABLE:
         return True
     if status_code == grpc.StatusCode.DEADLINE_EXCEEDED:
-        if isinstance(method, bytes):  # grpc.aio supplies the encoded path.
-            method = method.decode()
-        return method not in LONG_POLL_METHODS
+        return not is_long_poll_deadline(method, status_code)
     return False
 
 
@@ -130,6 +137,8 @@ class ClientResiliencyInterceptor(grpc.UnaryUnaryClientInterceptor):
             self._failure_tracker.record_success()
             return
         status_code = getattr(error, "code", lambda: None)()
+        if is_long_poll_deadline(method, status_code):
+            return
         if status_code is not None and is_client_transport_failure(method, status_code):
             if self._failure_tracker.record_failure():
                 self._on_recreate(self)
@@ -225,6 +234,8 @@ class AsyncClientResiliencyInterceptor(grpc.aio.UnaryUnaryClientInterceptor):
                 except Exception:
                     self._logger.exception("Could not read the status of a completed gRPC call")
                     continue
+            if is_long_poll_deadline(method, status):
+                continue
             if is_client_transport_failure(method, status):
                 if self._failure_tracker.record_failure():
                     self._on_recreate(self)

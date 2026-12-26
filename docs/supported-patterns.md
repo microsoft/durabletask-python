@@ -100,9 +100,10 @@ that thread's dispatch.
 
 On SDK-owned channels, both clients count consecutive unary RPCs that finish
 with `UNAVAILABLE` or `DEADLINE_EXCEEDED`. A deadline on a wait for orchestration
-start or completion is an expected timeout, not a transport failure. Successful
-replies and other server statuses reset the streak. On the async client, a
-pending call or local cancellation neither increments nor resets it.
+start or completion is an expected timeout, which neither increments nor resets
+the failure streak. Successful replies and other server statuses reset the
+streak. On the async client, a pending call or local cancellation neither
+increments nor resets it.
 
 By default, five consecutive transport failures trigger a background channel
 replacement, at most once every 30 seconds. Set the threshold or minimum interval
