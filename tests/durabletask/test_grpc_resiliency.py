@@ -256,7 +256,7 @@ async def _get_failure(client, status):
     assert error.value.details() == status.name
 
 
-@pytest.mark.parametrize("reset", ["success", "application_error", "peer_cancel", "wait_start", "wait_end"])
+@pytest.mark.parametrize("reset", ["success", "application_error", "peer_cancel"])
 async def test_async_channel_recreated_only_after_consecutive_transport_failures(async_sidecar, reset):
     address, _, _ = async_sidecar
     options = GrpcClientResiliencyOptions(channel_recreate_failure_threshold=2, min_recreate_interval_seconds=0)
@@ -265,13 +265,9 @@ async def test_async_channel_recreated_only_after_consecutive_transport_failures
         first_channel = client._channel
         if reset == "success":
             assert await client.get_orchestration_state("OK") is None
-        elif reset in ("application_error", "peer_cancel"):
+        else:
             await _get_failure(client, grpc.StatusCode.INVALID_ARGUMENT if reset == "application_error"
                                else grpc.StatusCode.CANCELLED)
-        else:
-            wait = client.wait_for_orchestration_start if reset == "wait_start" else client.wait_for_orchestration_completion
-            with pytest.raises(TimeoutError):
-                await wait("DEADLINE_EXCEEDED")
 
         await _get_failure(client, grpc.StatusCode.DEADLINE_EXCEEDED)
         assert client._recreate_task is None
@@ -279,6 +275,26 @@ async def test_async_channel_recreated_only_after_consecutive_transport_failures
         await asyncio.wait_for(client._recreate_done_event.wait(), timeout=5)
         assert client._channel is not first_channel
         assert await client.get_orchestration_state("OK") is None
+
+
+@pytest.mark.parametrize("wait_method", ["wait_for_orchestration_start", "wait_for_orchestration_completion"])
+async def test_async_long_poll_deadline_preserves_failure_streak(async_sidecar, wait_method):
+    address, _, _ = async_sidecar
+    options = GrpcClientResiliencyOptions(channel_recreate_failure_threshold=2, min_recreate_interval_seconds=0)
+    async with AsyncTaskHubGrpcClient(host_address=address, resiliency_options=options) as client:
+        original = client._channel
+        wait = getattr(client, wait_method)
+        for _ in range(3):
+            with pytest.raises(TimeoutError):
+                await wait("DEADLINE_EXCEEDED")
+        assert client._recreate_task is None
+        await _get_failure(client, grpc.StatusCode.UNAVAILABLE)
+        with pytest.raises(TimeoutError):
+            await wait("DEADLINE_EXCEEDED")
+        assert client._recreate_task is None
+        await _get_failure(client, grpc.StatusCode.UNAVAILABLE)
+        await asyncio.wait_for(client._recreate_done_event.wait(), timeout=5)
+        assert client._channel is not original
 
 
 async def test_async_immediate_interceptor_failure_does_not_overtake_completed_success(async_sidecar):

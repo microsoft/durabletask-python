@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+FIXED
+
+- Expected orchestration start and completion wait timeouts no longer reset the
+  transport-failure streak used by SDK-owned channels for recovery.
+
 ## v2.0.0rc7
 
 CHANGED

@@ -9,7 +9,7 @@ import grpc
 import pytest
 from collections import namedtuple
 from datetime import UTC, datetime
-from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, Mock, call, patch
 
 from google.protobuf import wrappers_pb2
 
@@ -837,27 +837,57 @@ def test_sync_client_close_closes_all_retired_sdk_channels_immediately():
         ("WaitForInstanceCompletion", "wait_for_orchestration_completion"),
     ],
 )
-def test_sync_client_resets_failure_tracking_after_long_poll_deadline(
+def test_sync_client_preserves_failure_tracking_after_long_poll_deadline(
         stub_method_name: str,
         client_method_name: str,
 ):
     stub = MagicMock()
-    stub.GetInstance.side_effect = FakeRpcError(grpc.StatusCode.UNAVAILABLE)
+    stub.GetInstance.side_effect = [
+        FakeRpcError(grpc.StatusCode.UNAVAILABLE),
+        FakeRpcError(grpc.StatusCode.UNAVAILABLE),
+        MagicMock(exists=False),
+        FakeRpcError(grpc.StatusCode.DEADLINE_EXCEEDED),
+        FakeRpcError(grpc.StatusCode.UNAVAILABLE),
+    ]
     getattr(stub, stub_method_name).side_effect = FakeRpcError(grpc.StatusCode.DEADLINE_EXCEEDED)
+    channel = MagicMock()
 
     with (
-        patch("durabletask.client.shared.get_grpc_channel", return_value=MagicMock()),
+        patch("durabletask.client.shared.get_grpc_channel", return_value=channel),
         patch("durabletask.client.stubs.TaskHubSidecarServiceStub", return_value=stub),
     ):
-        client = TaskHubGrpcClient(
-            resiliency_options=GrpcClientResiliencyOptions(channel_recreate_failure_threshold=2)
-        )
-        install_resilient_test_stubs(client)
-        with pytest.raises(FakeRpcError):
-            client.get_orchestration_state("abc")
-        with pytest.raises(TimeoutError):
-            getattr(client, client_method_name)("abc")
-        assert client._client_failure_tracker.consecutive_failures == 0
+        with TaskHubGrpcClient(
+                resiliency_options=GrpcClientResiliencyOptions(channel_recreate_failure_threshold=2)
+        ) as client:
+            install_resilient_test_stubs(client)
+            on_recreate = Mock()
+            client._resiliency_interceptor._on_recreate = on_recreate
+            wait = getattr(client, client_method_name)
+            for _ in range(3):
+                with pytest.raises(TimeoutError):
+                    wait("abc")
+            assert client._client_failure_tracker.consecutive_failures == 0
+            on_recreate.assert_not_called()
+            with pytest.raises(FakeRpcError):
+                client.get_orchestration_state("abc")
+            with pytest.raises(TimeoutError):
+                wait("abc")
+            assert client._client_failure_tracker.consecutive_failures == 1
+            on_recreate.assert_not_called()
+            with pytest.raises(FakeRpcError):
+                client.get_orchestration_state("abc")
+            on_recreate.assert_called_once_with(client._resiliency_interceptor)
+
+            assert client.get_orchestration_state("abc") is None
+            assert client._client_failure_tracker.consecutive_failures == 0
+            on_recreate.reset_mock()
+            with pytest.raises(FakeRpcError):
+                client.get_orchestration_state("abc")
+            assert client._client_failure_tracker.consecutive_failures == 1
+            on_recreate.assert_not_called()
+            with pytest.raises(FakeRpcError):
+                client.get_orchestration_state("abc")
+            on_recreate.assert_called_once_with(client._resiliency_interceptor)
 
 
 def test_sync_client_does_not_recreate_caller_owned_channel():
