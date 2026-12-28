@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+FIXED
+
+- `call_http` now sends request content as `text/plain` when no `Content-Type`
+header is supplied, matching v1, instead of `application/x-www-form-urlencoded`.
+
 ## v2.0.0rc7
 
 CHANGED
