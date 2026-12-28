@@ -16,9 +16,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from typing import Any
+from typing import Any, cast
 
 from durabletask.client import OrchestrationStatus
+from durabletask.internal.helpers import ensure_aware
 
 from durabletask.extensions.history_export._internal import (
     dt_from_iso,
@@ -182,6 +183,12 @@ class ExportFilter:
     completed_time_from: datetime
     completed_time_to: datetime | None = None
     runtime_status: list[OrchestrationStatus] | None = None
+
+    def __post_init__(self) -> None:
+        # Naive bounds mean UTC, as in ``to_dict``. Normalize them here so a
+        # window mixing naive and aware bounds can be compared.
+        self.completed_time_from = cast(datetime, ensure_aware(self.completed_time_from))
+        self.completed_time_to = ensure_aware(self.completed_time_to)
 
     def effective_runtime_status(self) -> list[OrchestrationStatus]:
         """Return the runtime statuses to use, applying the default."""
