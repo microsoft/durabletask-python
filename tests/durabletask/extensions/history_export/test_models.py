@@ -127,6 +127,21 @@ class TestConfigurationValidation:
                 destination=_basic_destination(),
             )
 
+    @pytest.mark.parametrize("start, end", [
+        (_WINDOW_START.replace(tzinfo=None), _WINDOW_END),
+        (_WINDOW_START, _WINDOW_END.replace(tzinfo=None)),
+    ])
+    def test_window_accepts_mixed_naive_and_aware_bounds(self, start, end) -> None:
+        options = ExportJobCreationOptions(
+            mode=ExportMode.BATCH,
+            completed_time_from=start,
+            completed_time_to=end,
+            destination=_basic_destination(),
+        )
+        config = options.to_configuration()
+        assert config.filter.completed_time_from == _WINDOW_START
+        assert config.filter.completed_time_to == _WINDOW_END
+
     def test_window_must_be_strictly_increasing(self) -> None:
         with pytest.raises(ValueError, match="strictly greater"):
             ExportJobConfiguration(

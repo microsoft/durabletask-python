@@ -7,6 +7,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+FIXED
+
+- History export jobs no longer raise `TypeError` when `completed_time_from` and
+`completed_time_to` mix naive and timezone-aware values. Naive values are treated as UTC.
+
 ## v1.14.1
 
 ADDED
