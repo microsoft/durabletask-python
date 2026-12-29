@@ -7,6 +7,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+FIXED
+
+- Preserved the parent's W3C `tracestate` when creating deferred client
+trace contexts and reconstructing orchestration trace contexts during replay.
+
 ## v1.14.1
 
 ADDED
