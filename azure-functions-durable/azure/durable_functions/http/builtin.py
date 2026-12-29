@@ -203,6 +203,10 @@ def builtin_http_activity(input: dict[str, Any]) -> dict[str, Any]:
     # ``content`` has already been serialized to a string by ``call_http`` (JSON
     # unless ``is_raw_str`` was set), so it is sent as-is.
     data = content.encode("utf-8") if isinstance(content, str) else None
+    if data is not None and _get_header(headers, "Content-Type") is None:
+        # Match the v1 host; urllib would otherwise label the body as
+        # ``application/x-www-form-urlencoded``.
+        headers["Content-Type"] = "text/plain"
     req = urllib.request.Request(url=uri, data=data, method=method, headers=headers)
 
     try:

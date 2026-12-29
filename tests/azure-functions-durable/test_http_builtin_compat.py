@@ -2,6 +2,8 @@
 # Licensed under the MIT License.
 
 from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 import urllib.error
@@ -146,6 +148,44 @@ def test_activity_adds_bearer_token_for_token_source():
     assert captured["headers"]["Authorization"] == "Bearer THE_TOKEN"
     fake_credential.get_token.assert_called_once_with(
         "https://management.core.windows.net/.default")
+
+
+@pytest.mark.parametrize("request_headers, expected", [
+    (None, "text/plain"),
+    ({"content-type": "application/json"}, "application/json"),
+])
+def test_activity_does_not_send_body_as_form_encoded(
+        request_headers, expected, monkeypatch):
+    # Keep a configured proxy from intercepting the loopback request.
+    monkeypatch.setenv("no_proxy", "*")
+    # urllib defaults the Content-Type to application/x-www-form-urlencoded.
+    received = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            received.append((self.headers.get_all("Content-Type"), body))
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, format, *args):
+            pass
+
+    with HTTPServer(("127.0.0.1", 0), _Handler) as server:
+        # Let the thread exit if the activity fails before connecting.
+        server.timeout = 10
+        thread = threading.Thread(target=server.handle_request)
+        thread.start()
+        builtin_http_activity({
+            "method": "POST",
+            "uri": f"http://127.0.0.1:{server.server_port}/",
+            "content": '{"a": 1}',
+            "headers": request_headers,
+        })
+        thread.join()
+
+    assert received == [([expected], b'{"a": 1}')]
 
 
 def test_credential_is_reused_across_activity_calls():
