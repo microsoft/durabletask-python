@@ -899,9 +899,10 @@ class TestReconstructTraceContext:
         assert result.spanID == "00f067aa0ba902b7"
         assert not result.HasField("traceState")
 
-    def test_preserves_tracestate(self):
+    @pytest.mark.parametrize("tracestate", ["rojo=00f067aa0ba902b7,congo=t61rcWkgMzE", ""])
+    def test_preserves_tracestate(self, tracestate: str):
         parent = _make_parent_trace_ctx()
-        parent.traceState.value = "rojo=00f067aa0ba902b7,congo=t61rcWkgMzE"
+        parent.traceState.value = tracestate
         original = parent.SerializeToString()
 
         result = tracing.reconstruct_trace_context(parent, _SAMPLE_CLIENT_SPAN_ID)
@@ -1676,9 +1677,10 @@ class TestGenerateClientTraceContext:
         assert result.spanID != ""
         assert not result.HasField("traceState")
 
-    def test_preserves_tracestate(self):
+    @pytest.mark.parametrize("tracestate", ["rojo=00f067aa0ba902b7,congo=t61rcWkgMzE", ""])
+    def test_preserves_tracestate(self, tracestate: str):
         parent = _make_parent_trace_ctx()
-        parent.traceState.value = "rojo=00f067aa0ba902b7,congo=t61rcWkgMzE"
+        parent.traceState.value = tracestate
         original = parent.SerializeToString()
 
         result = tracing.generate_client_trace_context(parent)
