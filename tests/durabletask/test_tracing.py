@@ -897,6 +897,20 @@ class TestReconstructTraceContext:
         assert parts[1] == "0af7651916cd43dd8448eb211c80319c"  # same trace ID
         assert parts[2] == "00f067aa0ba902b7"  # new span ID
         assert result.spanID == "00f067aa0ba902b7"
+        assert not result.HasField("traceState")
+
+    @pytest.mark.parametrize("tracestate", ["rojo=00f067aa0ba902b7,congo=t61rcWkgMzE", ""])
+    def test_preserves_tracestate(self, tracestate: str):
+        parent = _make_parent_trace_ctx()
+        parent.traceState.value = tracestate
+        original = parent.SerializeToString()
+
+        result = tracing.reconstruct_trace_context(parent, _SAMPLE_CLIENT_SPAN_ID)
+
+        assert result is not None
+        assert result.HasField("traceState")
+        assert result.traceState == parent.traceState
+        assert parent.SerializeToString() == original
 
     def test_preserves_trace_flags(self):
         parent = pb.TraceContext(
@@ -1661,6 +1675,20 @@ class TestGenerateClientTraceContext:
         assert result is not None
         assert result.traceParent != ""
         assert result.spanID != ""
+        assert not result.HasField("traceState")
+
+    @pytest.mark.parametrize("tracestate", ["rojo=00f067aa0ba902b7,congo=t61rcWkgMzE", ""])
+    def test_preserves_tracestate(self, tracestate: str):
+        parent = _make_parent_trace_ctx()
+        parent.traceState.value = tracestate
+        original = parent.SerializeToString()
+
+        result = tracing.generate_client_trace_context(parent)
+
+        assert result is not None
+        assert result.HasField("traceState")
+        assert result.traceState == parent.traceState
+        assert parent.SerializeToString() == original
 
     def test_preserves_trace_id(self):
         parent = pb.TraceContext(

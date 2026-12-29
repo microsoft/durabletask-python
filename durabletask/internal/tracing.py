@@ -594,6 +594,7 @@ def generate_client_trace_context(
     traceparent = f"00-{trace_id:032x}-{span_id:016x}-{flags:02x}"
     return pb.TraceContext(
         traceParent=traceparent,
+        traceState=parent_trace_context.traceState if parent_trace_context.HasField("traceState") else None,
         spanID=format(span_id, '016x'),
     )
 
@@ -894,6 +895,7 @@ def reconstruct_trace_context(
     traceparent = f"00-{trace_id:032x}-{span_id}-{flags:02x}"
     return pb.TraceContext(
         traceParent=traceparent,
+        traceState=parent_trace_context.traceState if parent_trace_context.HasField("traceState") else None,
         spanID=span_id,
     )
 
