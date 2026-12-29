@@ -154,7 +154,10 @@ def test_activity_adds_bearer_token_for_token_source():
     (None, "text/plain"),
     ({"content-type": "application/json"}, "application/json"),
 ])
-def test_activity_does_not_send_body_as_form_encoded(request_headers, expected):
+def test_activity_does_not_send_body_as_form_encoded(
+        request_headers, expected, monkeypatch):
+    # Keep a configured proxy from intercepting the loopback request.
+    monkeypatch.setenv("no_proxy", "*")
     # urllib defaults the Content-Type to application/x-www-form-urlencoded.
     received = []
 
@@ -170,6 +173,8 @@ def test_activity_does_not_send_body_as_form_encoded(request_headers, expected):
             pass
 
     with HTTPServer(("127.0.0.1", 0), _Handler) as server:
+        # Let the thread exit if the activity fails before connecting.
+        server.timeout = 10
         thread = threading.Thread(target=server.handle_request)
         thread.start()
         builtin_http_activity({
