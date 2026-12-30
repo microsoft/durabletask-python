@@ -156,6 +156,15 @@ class ExportDestination:
     def __post_init__(self) -> None:
         if not self.container:
             raise ValueError("destination.container must be a non-empty string")
+        if self.prefix is not None:
+            if self.prefix.startswith("/") or "\\" in self.prefix:
+                raise ValueError(
+                    "destination.prefix must be a relative forward-slash path"
+                )
+            if any(part in (".", "..") for part in self.prefix.split("/")):
+                raise ValueError(
+                    "destination.prefix must not contain '.' or '..' path segments"
+                )
 
     def to_dict(self) -> dict[str, Any]:
         return {"container": self.container, "prefix": self.prefix}
