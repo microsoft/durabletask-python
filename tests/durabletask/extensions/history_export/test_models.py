@@ -328,3 +328,24 @@ class TestExportJobStateRoundTrip:
         assert restored.config.filter.runtime_status == [
             OrchestrationStatus.COMPLETED
         ]
+
+
+@pytest.mark.parametrize(
+    "bad_prefix",
+    [
+        "/leading-slash",
+        "../other-container",
+        "a/../b",
+        "./current",
+        "a/./b",
+        "back\\slash",
+    ],
+)
+def test_export_destination_rejects_invalid_prefix(bad_prefix: str) -> None:
+    with pytest.raises(ValueError, match="destination.prefix"):
+        ExportDestination(container="exports", prefix=bad_prefix)
+
+
+def test_export_destination_allows_nested_relative_prefix() -> None:
+    dest = ExportDestination(container="exports", prefix="2026/12/run-1")
+    assert dest.prefix == "2026/12/run-1"

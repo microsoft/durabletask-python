@@ -145,6 +145,15 @@ class AzureBlobHistoryExportWriter:
         # instance.  Run a separate writer per destination container
         # if you need per-job routing.
         del container
+        if (
+            not blob_name
+            or blob_name.startswith("/")
+            or "\\" in blob_name
+            or any(part in (".", "..") for part in blob_name.split("/"))
+        ):
+            raise ValueError(
+                "blob_name must be a relative path without '.' or '..' segments"
+            )
         self._ensure_container()
         container_client = self._service.get_container_client(
             self._options.container_name
