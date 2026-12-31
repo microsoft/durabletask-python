@@ -20,12 +20,15 @@ and [Azure Durable Functions](https://learn.microsoft.com/azure/azure-functions/
 
 The core SDK and Azure Managed provider require Python 3.11 or later.
 The Azure Functions Durable provider requires Python 3.13 or later.
+Supported interpreter versions do not guarantee recorded-history compatibility; see
+[Python runtime compatibility and orchestration replay](./docs/runtime-compatibility.md).
 
 ## References
 
 - [Supported Patterns](./docs/supported-patterns.md)
 - [Available Features](./docs/features.md)
 - [Serialization and Replay](./docs/serialization.md)
+- [Python Runtime Compatibility and Replay](./docs/runtime-compatibility.md)
 - [Getting Started](./docs/getting-started.md)
 - [Development Guide](./docs/development.md)
 - [Azure Functions Durable 2.x](./azure-functions-durable/README.md)

@@ -32,7 +32,9 @@ upgrade during deployment can cause existing orchestrations to fail
 unexpectedly. Review the [migration guide](MIGRATION_GUIDE.md) and test replay
 before upgrading. A major-version constraint does not pin the `durabletask`
 dependency or guarantee replay compatibility; lock the complete dependency
-graph for reproducible deployments.
+graph for reproducible deployments. Review
+[Python runtime compatibility and replay](../docs/runtime-compatibility.md#azure-functions-deployments)
+when changing the Function App interpreter or other execution dependencies.
 
 After the first durable-client, orchestrator, or entity invocation,
 each Python worker checks accessible `requirements.txt` files in the

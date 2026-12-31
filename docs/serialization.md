@@ -10,7 +10,8 @@ Azure Functions Durable uses the shared Azure Functions codec instead. Its
 serialization behavior is not described by the type matrix below; see the
 [provider documentation](../azure-functions-durable/README.md#json-payload-typing-and-legacy-compatibility).
 The compatibility policy also guides changes in this repository to that
-provider's default serialization.
+provider's default serialization. See [Python runtime compatibility](runtime-compatibility.md)
+for the broader execution environment and safe deployment strategies.
 
 ## Compatibility policy
 
