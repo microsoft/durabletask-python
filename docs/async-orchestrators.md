@@ -431,7 +431,7 @@ explicitly with `await gen.aclose()` or iterate it inside
 > upgrading, either drain existing instances, or keep them routed to workers
 > pinned to the original Python minor version and dependencies throughout the
 > rollout. See
-> [#337](https://github.com/microsoft/durabletask-python/issues/337).
+> [Python runtime compatibility and replay](runtime-compatibility.md).
 
 Ordinary async helpers rerun during replay. Their return values are not
 automatically checkpointed. There are no local/virtual activities and no

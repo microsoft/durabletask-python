@@ -10,7 +10,9 @@ for starting child orchestrations, scheduling activities, and waiting for
 external events. Orchestrations are fault-tolerant and durable: they recover
 from failures by rebuilding local state through replay. Orchestrator code must
 be deterministic. See the [async authoring contract](async-orchestrators.md)
-for supported asyncio operations and replay constraints.
+for supported asyncio operations and replay constraints. See
+[Python runtime compatibility](runtime-compatibility.md) before upgrading
+the interpreter or dependencies of existing instances.
 
 ### Orchestration ID reuse
 

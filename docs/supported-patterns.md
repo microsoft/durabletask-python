@@ -5,6 +5,8 @@ The following orchestration patterns are currently supported.
 Generator and native coroutine orchestrators share these durable patterns.
 See the [async orchestrator contract](async-orchestrators.md) for supported
 asyncio composition, durable clocks/timeouts, and dispatch-local cleanup.
+For both authoring styles, see [Python runtime compatibility](runtime-compatibility.md)
+for replay constraints during interpreter and dependency upgrades.
 Async orchestrators receive cold coroutine operations and owned event/timeouts
 automatically. Generator orchestrators retain eager handles; async code can
 obtain them through `ctx.as_task_context()` and share them via `handle.wait()`.

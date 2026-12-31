@@ -1,5 +1,8 @@
 # Getting Started
 
+Before upgrading workers that process existing instances, see
+[Python runtime compatibility and replay](runtime-compatibility.md).
+
 ## Configure Azure Managed Authentication
 
 Pass an Azure `TokenCredential` to the Azure Managed client or worker. Use
